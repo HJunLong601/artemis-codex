@@ -15,6 +15,7 @@
 import os
 from pathlib import Path
 import shutil
+import subprocess
 
 from setuptools import Extension, find_namespace_packages, setup
 from setuptools.command.build_py import build_py as _build_py
@@ -24,15 +25,42 @@ USE_CYTHON = os.environ.get("USE_CYTHON", "0") == "1"
 
 
 def _showcase_dist(source_root: Path) -> Path | None:
-    """Locate a complete Angular browser build in a source or sdist tree."""
-    base_dist = source_root / "apps" / "showcase_ui" / "dist"
+    """返回发布用前端目录；source_root 为源码或 sdist 根目录，缺资源时返回 None。
+
+    有前端源码时同步安装锁定依赖并编译，写入源码树的 node_modules/dist；
+    缺少 npm、命令失败或编译未生成页面时抛出 RuntimeError，禁止回退到旧资源。
+    不含前端源码的 sdist 使用打包时生成的内置资源，无需 Node/npm。
+    """
+    frontend = source_root / "apps" / "showcase_ui"
+    has_source = (frontend / "src").is_dir() or (frontend / "package.json").is_file()
+    if has_source:
+        # Git 安装没有被忽略的 dist，必须从当前源码构建，不能复用仓库中的旧页面。
+        npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+        if npm is None:
+            raise RuntimeError(
+                "Building Artemis from Git requires Node.js and npm. "
+                "Install a Node.js version supported by Angular, or install a prebuilt wheel."
+            )
+        try:
+            subprocess.run([npm, "ci"], cwd=frontend, check=True)
+            subprocess.run([npm, "run", "build"], cwd=frontend, check=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise RuntimeError("Cannot build Artemis frontend; refusing to bundle stale UI assets.") from error
+
+    base_dist = frontend / "dist"
     candidates = (
         base_dist / "frontend" / "browser",
         base_dist / "browser",
         base_dist / "frontend",
         base_dist,
-        source_root / "artemis" / "resources" / "showcase_ui",
     )
+    if has_source:
+        result = next((path for path in candidates if (path / "index.html").is_file()), None)
+        if result is None:
+            raise RuntimeError("Artemis frontend build did not produce index.html.")
+        return result
+    # sdist 已移除前端源码，仅使用生成分发包时复制的资源，不依赖构建机目录。
+    candidates = (source_root / "artemis" / "resources" / "showcase_ui",)
     return next((path for path in candidates if (path / "index.html").is_file()), None)
 
 
