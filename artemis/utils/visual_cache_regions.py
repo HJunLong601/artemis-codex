@@ -10,6 +10,8 @@ import hashlib
 import re
 from typing import cast
 
+from PIL import Image
+
 from artemis.utils.visual_cache_guards import digest
 from artemis.utils.visual_page_fingerprint import node_bounds
 
@@ -106,8 +108,72 @@ def _canonical(node):
     return {k: v for k, v in node.items() if k not in ("index", "child_count", "childCount")}
 
 
+def _same_app(node, application):
+    """检查节点是否属于当前前台应用；未声明 package 的兼容节点默认放行。"""
+    package = node.get("package")
+    return not package or package == application
+
+
+def _bottom_row_boxes(tabs, size):
+    """将底部候选控件按垂直对齐行聚类，优先从最靠近底部的行筛选固定控件区外接矩形。
+
+    参数：
+        tabs: (node, box) 列表，其中 box 为 (left, top, right, bottom) 像素坐标。
+        size: 当前屏幕像素尺寸 (width, height)。
+
+    返回值：
+        满足控件数量（2..8）、水平互不重叠、总宽 >= 50% 屏宽且贴近底部（>= 85% 屏高）的
+        外接矩形；若无匹配行则返回 None。
+    """
+    width, height = size
+    if not tabs or width <= 0 or height <= 0:
+        return None
+    # 按底边坐标降序优先聚类最贴近屏幕底缘的行，防止上方悬浮工具条干扰导航栏识别。
+    rows: list[list[tuple[int, int, int, int]]] = []
+    tolerance = height * 0.025
+    for _, box in sorted(tabs, key=lambda item: (-item[1][3], item[1][0])):
+        placed = False
+        for row in rows:
+            row_tops = [b[1] for b in row] + [box[1]]
+            if max(row_tops) - min(row_tops) <= tolerance:
+                row.append(box)
+                placed = True
+                break
+        if not placed:
+            rows.append([box])
+    for row in rows:
+        if not (2 <= len(row) <= 8):
+            continue
+        outer = (
+            min(b[0] for b in row),
+            min(b[1] for b in row),
+            max(b[2] for b in row),
+            max(b[3] for b in row),
+        )
+        separated = all(
+            a[2] <= b[0] or b[2] <= a[0] for i, a in enumerate(row) for b in row[i + 1 :]
+        )
+        if separated and outer[2] - outer[0] >= width * 0.5 and outer[3] >= height * 0.85:
+            return outer
+    return None
+
+
 def region_blocker(scope, box):
-    for node in scope.hierarchy:
+    box_tuple = tuple(box)
+    width, height = scope.image_size
+    # 记录区域内部首个可见子节点在层级树中的位置，用以区分祖先背景层与前景覆盖遮罩。
+    first_inside = next(
+        (
+            idx
+            for idx, node in enumerate(scope.hierarchy)
+            if isinstance(node, dict)
+            and _visible(node)
+            and (node_box := node_bounds(node))
+            and _contains(box_tuple, node_box)
+        ),
+        None,
+    )
+    for idx, node in enumerate(scope.hierarchy):
         if not isinstance(node, dict) or not _visible(node):
             continue
         name = (_class(node) + " " + _identity(node) + " " + str(node.get("role", ""))).lower()
@@ -123,15 +189,32 @@ def region_blocker(scope, box):
         ):
             return "region_occluded"
         frame = node_bounds(node)
-        if not frame or not _intersects(frame, box):
+        if not frame or not _intersects(frame, box_tuple):
             continue
         if package and package != scope.application:
             return "region_occluded"
-        if not _contains(box, frame) and not _contains(frame, box):
+        if not _contains(box_tuple, frame) and not _contains(frame, box_tuple):
             return "region_overlap"
-        if frame != tuple(box) and _contains(frame, box) and _true(node.get("clickable")):
-            return "region_occluded"
-        if _contains(frame, box) and _true(node.get("scrollable")):
+        if frame != box_tuple and _contains(frame, box_tuple) and _true(node.get("clickable")):
+            # 仅放行在层级中位于区域之前、无文本/描述/资源 ID 且占主视口 >= 75% 宽高的背景根容器。
+            is_background_root = (
+                first_inside is not None
+                and idx < first_inside
+                and width > 0
+                and height > 0
+                and not (
+                    node.get("text")
+                    or node.get("content-desc")
+                    or node.get("content_desc")
+                    or node.get("accessibilityText")
+                    or _identity(node)
+                )
+                and frame[2] - frame[0] >= width * 0.75
+                and frame[3] - frame[1] >= height * 0.75
+            )
+            if not is_background_root:
+                return "region_occluded"
+        if _contains(frame, box_tuple) and _true(node.get("scrollable")):
             return "region_not_fixed"
     return ""
 
@@ -150,37 +233,34 @@ def regions_for_scope(scope):
             proposals.append((kind, box, _identity(node) or _class(node) or str(node.get("role"))))
     # Some frameworks expose semantic Tab nodes without a named parent container.
     tabs = [
-        (n, b) for n, b in nodes if b and _semantic_tab(n) and b[1] >= scope.image_size[1] * 0.7
+        (n, b)
+        for n, b in nodes
+        if b
+        and _same_app(n, scope.application)
+        and _semantic_tab(n)
+        and b[1] >= scope.image_size[1] * 0.7
     ]
     inferred_kind = "bottom_navigation"
     if len(tabs) < 2:
         # Frameworks may expose tabs as ordinary labeled clickable views. The whole
         # separated edge row is verified, never just a guessed bottom-screen crop.
+        # 限定同应用且单控件宽度不超过屏宽 60%，排除系统三键导航栏与底部全宽列表项。
         tabs = [
             (n, b)
             for n, b in nodes
             if b
+            and _same_app(n, scope.application)
             and _true(n.get("clickable"))
             and (n.get("text") or n.get("content-desc") or n.get("content_desc") or _identity(n))
             and b[1] >= scope.image_size[1] * 0.7
             and b[3] - b[1] <= scope.image_size[1] * 0.15
+            and b[2] - b[0] <= scope.image_size[0] * 0.6
         ]
         inferred_kind = "bottom_controls"
-    if not any(p[0] == "bottom_navigation" for p in proposals) and 2 <= len(tabs) <= 8:
-        boxes = [b for _, b in tabs]
-        box = (
-            min(b[0] for b in boxes),
-            min(b[1] for b in boxes),
-            max(b[2] for b in boxes),
-            max(b[3] for b in boxes),
-        )
-        width, height = scope.image_size
-        aligned = max(b[1] for b in boxes) - min(b[1] for b in boxes) <= height * 0.025
-        separated = all(
-            a[2] <= b[0] or b[2] <= a[0] for i, a in enumerate(boxes) for b in boxes[i + 1 :]
-        )
-        if aligned and separated and box[2] - box[0] >= width * 0.5 and box[3] >= height * 0.85:
-            proposals.append((inferred_kind, box, "observed-edge-row"))
+    if not any(p[0] == "bottom_navigation" for p in proposals):
+        edge_box = _bottom_row_boxes(tabs, scope.image_size)
+        if edge_box is not None:
+            proposals.append((inferred_kind, edge_box, "observed-edge-row"))
     result = []
     for kind, box, identity in proposals[:16]:
         if region_blocker(scope, box):
@@ -199,10 +279,16 @@ def regions_for_scope(scope):
         if patch.width < 8 or patch.height < 8 or all(a == b for a, b in patch.getextrema()):
             continue
         key = digest(
-            ["region-v1", scope.application, scope.activity, scope.image_size, kind, identity, box]
+            ["region-v2", scope.application, scope.activity, scope.image_size, kind, identity, box]
         )
         nodes_guard = digest(contained)
-        pixels_guard = hashlib.sha256(patch.tobytes()).hexdigest()
+        # 对齐 local_guard 的下采样与 4-bit 量化策略，容忍轻微压缩噪点同时保留选中色/角标变化感知。
+        sig_width = min(256, patch.width)
+        sig_height = max(8, round(patch.height * sig_width / patch.width))
+        signature = patch.resize((sig_width, sig_height), Image.Resampling.BOX).point(
+            lambda p: p // 16
+        )
+        pixels_guard = hashlib.sha256(signature.tobytes()).hexdigest()
         guard = digest([nodes_guard, pixels_guard])
         result.append(FixedRegion(kind, box, identity, key, guard, nodes_guard, pixels_guard))
     return result

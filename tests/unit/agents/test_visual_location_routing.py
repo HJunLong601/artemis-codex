@@ -4,7 +4,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from PIL import Image
+from PIL import Image, ImageDraw
 import pytest
 
 from artemis.agents.explorer.explorer import Explorer
@@ -281,3 +281,75 @@ async def test_unknown_or_changed_activity_never_reuses_android_location(environ
     result = await run(ctx, state)
     assert result.get("location_cache_hits", 0) == 0
     assert inference.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_flash_on_demand_write_infers_bounds_and_hits_after_remote_ui_change(
+    environment, monkeypatch
+):
+    """验证 batch_prefetch=False 下 Flash 按需定位自动推断控件边界并在页面局部未变时触发元素级命中。
+
+    前置条件：关闭批量预取，页面中在 [20, 120, 40, 160] 位置存在带纹理的可点击图标节点，
+    目标以外区域包含一条列表文案节点。
+    关键行为：首次 Flash 定位图标写入缓存，随后修改远端列表文案与无关像素使整页 page_key 变化，
+    再次以相同查询运行 Flash 定位。
+    预期结果：第二次调用跳过视觉模型直接命中（location_cache_hits == 1），且 inference 仅被调用一次。
+    """
+    from artemis.config import AgentGlobalConfig
+
+    ctx, state, driver, inference = environment
+    # 使用虚构包名，测试数据不依赖设备实际安装的应用。
+    driver.get_current_app.return_value = ("org.example.fixture", ".FixturePage")
+    ctx.agent_config = AgentGlobalConfig.model_validate(
+        {"visual_location_cache": {"enabled": True, "batch_prefetch": False}}
+    )
+    image = Image.new("RGB", (100, 200), (245, 245, 245))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((20, 120, 39, 159), fill=(30, 90, 210))
+    draw.ellipse((25, 132, 35, 148), fill=(250, 200, 40))
+    image.save(state.latest_screenshot)
+
+    state.latest_ui_hierarchy = [
+        {
+            "resource-id": "org.example.fixture:id/gear",
+            "content-desc": "",
+            "clickable": True,
+            "enabled": True,
+            "visible": True,
+            "package": "org.example.fixture",
+            "bounds": "[20,120][40,160]",
+        },
+        {
+            "text": "Remote Item 1",
+            "clickable": False,
+            "enabled": True,
+            "visible": True,
+            "package": "org.example.fixture",
+            "bounds": "[10,20][90,60]",
+        },
+    ]
+
+    first = await run(ctx, state, query="gear icon")
+    assert first["candidates"][0]["coords"] == [300, 700]
+    assert inference.await_count == 1
+
+    # 仅修改远端列表文字与远端像素，目标按钮与周边局部区域保持不变。
+    updated_image = image.copy()
+    ImageDraw.Draw(updated_image).rectangle((12, 22, 80, 50), fill=(180, 200, 220))
+    updated_image.save(state.latest_screenshot)
+    state.latest_ui_hierarchy[1]["text"] = "Remote Item 2"
+    state.latest_ui_hierarchy.append(
+        {
+            "text": "Extra Row",
+            "clickable": False,
+            "enabled": True,
+            "visible": True,
+            "package": "org.example.fixture",
+            "bounds": "[10,65][90,95]",
+        }
+    )
+
+    second = await run(ctx, state, query="gear icon")
+    assert second["location_cache_hits"] == 1
+    assert second["candidates"][0]["coords"] == [300, 700]
+    assert inference.await_count == 1

@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import sqlite3
 import time
+from types import SimpleNamespace
 
 from PIL import Image, ImageOps
 
@@ -149,6 +150,56 @@ def screen_scope(
     )
 
 
+def _valid_device_id(value) -> str | None:
+    """校验设备标识是否有效，过滤空串及未绑定真实序列号的占位值。
+
+    参数：
+        value: 待校验的设备标识对象。
+
+    返回值：
+        合法的非空设备序列号字符串；无效或属于占位符（default-device / default / pending）时返回 None。
+    """
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or cleaned in {"default-device", "default", "pending"}:
+        return None
+    return cleaned
+
+
+def _resolve_device_id(ctx, device, driver=None) -> str | None:
+    """按优先级从设备上下文、上下文属性、UI 客户端及已建 driver 中解析真实设备标识。
+
+    参数：
+        ctx: 当前任务或探索器上下文。
+        device: ctx.device 对象。
+        driver: 可选的设备驱动实例；仅读取已有字段与私有 _device.serial，不触发懒连接。
+
+    返回值：
+        解析得到的真实设备标识字符串；均无效时返回 None。
+    """
+    candidates = [
+        getattr(device, "device_id", None),
+        getattr(device, "device_serial", None),
+        getattr(ctx, "device_serial", None),
+        getattr(getattr(ctx, "ui_adb_client", None), "device_id", None),
+    ]
+    if driver is not None:
+        candidates.extend(
+            (
+                getattr(driver, "device_id", None),
+                getattr(driver, "serial", None),
+                # 仅检查已存在的 _device 实例，避免访问 driver.device 触发潜在懒连接。
+                getattr(getattr(driver, "_device", None), "serial", None),
+            )
+        )
+    for candidate in candidates:
+        resolved = _valid_device_id(candidate)
+        if resolved is not None:
+            return resolved
+    return None
+
+
 async def scope_for_state(ctx, state, screenshot_path) -> LocationScope | None:
     """Unknown device/app, old frames and corrupt images must bypass caching."""
     if os.getenv("ARTEMIS_VISUAL_LOCATION_CACHE", "1") == "0" or ctx is None or state is None:
@@ -165,16 +216,28 @@ async def scope_for_state(ctx, state, screenshot_path) -> LocationScope | None:
     device = getattr(ctx, "device", None)
     if device is None:
         return await bypass("device_unavailable")
-    device_id = getattr(device, "device_id", None)
-    if not isinstance(device_id, str) or not device_id or device_id == "default-device":
+    driver = getattr(ctx, "_active_driver", None)
+    device_id = _resolve_device_id(ctx, device, driver)
+    if device_id is None:
+        # 当上下文仅持有占位设备标识时，尝试从当前驱动兜底读取真实序列号，避免静默跳过缓存。
+        try:
+            from artemis.drivers.factory import get_driver
+
+            driver = get_driver(ctx)
+            device_id = _resolve_device_id(ctx, device, driver)
+        except Exception:
+            device_id = None
+    if device_id is None:
         return await bypass("device_unknown")
     if str(screenshot_path) != getattr(state, "latest_screenshot", None):
         return await bypass("historical_frame")
     try:
         from artemis.agents.explorer.geometry import resolve_screen_size
-        from artemis.drivers.factory import get_driver
 
-        driver = get_driver(ctx)
+        if driver is None:
+            from artemis.drivers.factory import get_driver
+
+            driver = get_driver(ctx)
         try:
             application, activity = await asyncio.wait_for(driver.get_current_app(), timeout=2)
         except TimeoutError:
@@ -204,9 +267,19 @@ async def scope_for_state(ctx, state, screenshot_path) -> LocationScope | None:
                     status_bar = await asyncio.wait_for(observation, timeout=1)
             except Exception:
                 logger.debug("Status-bar bounds unavailable; keeping full-screen guard")
+        scope_device = (
+            device
+            if device_id == getattr(device, "device_id", None)
+            else SimpleNamespace(
+                mobile_platform=device.mobile_platform,
+                device_id=device_id,
+                device_name=getattr(device, "device_name", None),
+                device_kind=getattr(device, "device_kind", None),
+            )
+        )
         scope = await asyncio.to_thread(
             lambda: screen_scope(
-                device,
+                scope_device,
                 application,
                 Path(screenshot_path).read_bytes(),
                 hierarchy,

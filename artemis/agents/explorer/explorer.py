@@ -54,6 +54,7 @@ from artemis.graph.state import State
 from artemis.llm.google import is_gemini_model, strip_provider_prefix
 from artemis.utils.ocr_api import is_ocr_configured
 from artemis.utils.visual_cache_candidates import candidate_hint
+from artemis.utils.visual_cache_guards import infer_live_bounds
 from artemis.utils.visual_location_cache import (
     cache_config_for_context,
     configured_cache,
@@ -572,8 +573,16 @@ class Explorer(PerceptionToolsMixin, UniversalRunnerMixin, RunSetupMixin, Native
                                     ]
                                 )
                                 if len(matches) == 1:
+                                    # 若单目标推理未携带矩形边界，保守尝试从当前 UI 树补全，不修改返回给上层的对象。
+                                    entry = matches[0]
+                                    if isinstance(entry, dict) and not entry.get("bounds"):
+                                        inferred_bounds = infer_live_bounds(
+                                            scope, entry.get("coords")
+                                        )
+                                        if inferred_bounds is not None:
+                                            entry = {**entry, "bounds": inferred_bounds}
                                     await asyncio.to_thread(
-                                        cache.put, scope, target, namespace, matches[0]
+                                        cache.put, scope, target, namespace, entry
                                     )
                         await asyncio.to_thread(cache.set_page_name, scope, answer.get("page_name"))
                     answer.pop("common_elements", None)

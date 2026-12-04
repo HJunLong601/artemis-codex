@@ -1,10 +1,12 @@
 """Explain skipped cache admission without weakening normal model fallback."""
 
 from contextlib import closing
+from io import BytesIO
 import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from PIL import Image
 import pytest
 
 from artemis.config.agent import VisualLocationCacheConfig
@@ -82,3 +84,31 @@ async def test_telemetry_storage_failure_keeps_normal_cache_bypass(admission):
     path.write_bytes(b"corrupt database")
     driver.get_current_app.return_value = ("example.app", None)
     assert await scope_for_state(ctx, state, "current.png") is None
+
+
+@pytest.mark.asyncio
+async def test_default_device_placeholder_resolves_real_serial_from_driver(admission, tmp_path):
+    """验证当 ctx.device.device_id 为 default-device 时，可从驱动兜底解析真实设备标识而不绕过缓存。
+
+    前置条件：ctx.device.device_id 为 'default-device'，driver 提供有效 device_id，且存在当前截图文件。
+    关键行为：调用 scope_for_state(ctx, state, screenshot_path)。
+    预期结果：返回有效的 LocationScope，cache_bypasses 无记录，且不修改原 ctx.device.device_id。
+    """
+    ctx, state, driver, _, path = admission
+    shot = tmp_path / "current.png"
+    buf = BytesIO()
+    Image.new("RGB", (100, 200), "white").save(buf, format="PNG")
+    shot.write_bytes(buf.getvalue())
+    state.latest_screenshot = str(shot)
+    ctx.device.device_id = "default-device"
+    ctx.device.device_width = 100
+    ctx.device.device_height = 200
+    driver.device_id = "real-serial-001"
+
+    scope = await scope_for_state(ctx, state, str(shot))
+    assert scope is not None
+    assert scope.application == "example.app"
+    assert ctx.device.device_id == "default-device"
+    if path.exists():
+        with closing(sqlite3.connect(path)) as db:
+            assert db.execute("SELECT reason,count FROM cache_bypasses").fetchall() == []

@@ -33,6 +33,7 @@ from artemis.utils.visual_location_cache import (
 )
 from artemis.utils.visual_page_elements import inventory_instruction, page_name_instruction
 from artemis.utils.visual_cache_candidates import candidate_hint
+from artemis.utils.visual_cache_guards import infer_live_bounds
 from third_party.mobile_use.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -352,15 +353,21 @@ async def _run_object_detection(
                 if isinstance(item, dict) and item.get("label") == query
             ]
             if len(matches) == 1:
+                point = matches[0].get("point")
+                location = {
+                    "coords": point,
+                    "description": query,
+                }
+                # 批量预取关闭时，从当前原生 UI 树保守补全唯一控件边界，使按需缓存支持局部守卫。
+                inferred_bounds = infer_live_bounds(cache_scope, point)
+                if inferred_bounds is not None:
+                    location["bounds"] = inferred_bounds
                 await asyncio.to_thread(
                     cache.put,
                     cache_scope,
                     query,
                     namespace,
-                    {
-                        "coords": matches[0].get("point"),
-                        "description": query,
-                    },
+                    location,
                 )
 
         if page_metadata:
