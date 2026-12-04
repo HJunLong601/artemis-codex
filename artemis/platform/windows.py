@@ -21,71 +21,12 @@ import subprocess
 import sys
 import tempfile
 
+from artemis.platform.user_paths import UserDataPaths
 from artemis.platform.base import IPlatform, IPlatformPaths, IPlatformProcess, OSType
 
 
-class WindowsPlatformPaths(IPlatformPaths):
-    """Windows paths adhering to KnownFolders (%APPDATA% / %LOCALAPPDATA%)."""
-
-    def __init__(self):
-        self._home = Path.home()
-
-    @property
-    def config_dir(self) -> Path:
-        appdata = os.getenv("APPDATA")
-        if appdata:
-            p = Path(appdata) / "Artemis"
-        else:
-            p = self._home / "AppData" / "Roaming" / "Artemis"
-        p.mkdir(parents=True, exist_ok=True)
-        return p
-
-    @property
-    def data_dir(self) -> Path:
-        env_dir = os.getenv("ARTEMIS_APP_DIR") or os.getenv("ANTIGRAVITY_APP_DIR")
-        if env_dir:
-            p = Path(env_dir)
-            p.mkdir(parents=True, exist_ok=True)
-            return p
-
-        local_appdata = os.getenv("LOCALAPPDATA")
-        if local_appdata:
-            p = Path(local_appdata) / "Artemis"
-            p.mkdir(parents=True, exist_ok=True)
-            return p
-
-        legacy_jetski = self._home / ".gemini" / "jetski"
-        if legacy_jetski.exists():
-            return legacy_jetski
-
-        legacy_artemis = self._home / ".artemis"
-        if legacy_artemis.exists():
-            return legacy_artemis
-
-        p = self._home / "AppData" / "Local" / "Artemis"
-        p.mkdir(parents=True, exist_ok=True)
-        return p
-
-    @property
-    def cache_dir(self) -> Path:
-        p = self.data_dir / "cache"
-        p.mkdir(parents=True, exist_ok=True)
-        return p
-
-    @property
-    def logs_dir(self) -> Path:
-        p = self.data_dir / "logs"
-        p.mkdir(parents=True, exist_ok=True)
-        return p
-
-    def temp_dir(self, subfolder: str | None = None) -> Path:
-        base = Path(tempfile.gettempdir()) / "artemis"
-        target = base / subfolder if subfolder else base
-        target.mkdir(parents=True, exist_ok=True)
-        return target
-
-    def resolve_app_dir(self) -> Path:
-        return self.data_dir
+class WindowsPlatformPaths(UserDataPaths):
+    """Windows 平台沿用统一的 ~/.artemis 数据目录规则。"""
 
 
 class WindowsPlatformProcess(IPlatformProcess):

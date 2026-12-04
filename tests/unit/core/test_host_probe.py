@@ -305,7 +305,7 @@ async def test_unwritable_traces_dir_fails_even_with_other_warnings(host_env, mo
     assert result.metadata["traces_dir_writable"] is False
     assert result.metadata["traces_dir_error"] == "denied"
     assert result.actions[0].label == "Fix Traces Directory"
-    assert "ARTEMIS_TRACES_DIR" in result.actions[0].payload
+    assert "Make" in result.actions[0].payload
     # The port problem is still reported alongside the blocking failure.
     assert "port 8000 is held" in result.description.lower()
 
@@ -383,7 +383,7 @@ async def test_traces_path_creation_error_becomes_fail_not_crash(host_env, monke
         raise PermissionError(13, "Permission denied", str(host_env / "traces"))
 
     monkeypatch.setattr("artemis.config.paths.get_default_traces_path", denied)
-    monkeypatch.setenv("ARTEMIS_TRACES_DIR", str(host_env / "ro" / "traces"))
+    monkeypatch.setattr("artemis.config.paths.get_app_dir", lambda: host_env / "ro")
 
     result = await IntegrationHostProbe().probe()
 
@@ -397,27 +397,16 @@ async def test_traces_path_creation_error_becomes_fail_not_crash(host_env, monke
     assert Path(meta["traces_dir"]) == host_env / "ro" / "traces"
     assert not (host_env / "ro").exists()
     assert result.actions[0].label == "Fix Traces Directory"
-    assert "ARTEMIS_TRACES_DIR" in result.actions[0].payload
+    assert "Make" in result.actions[0].payload
     assert "not writable" in result.description
 
 
-def test_intended_traces_path_mirrors_selection_without_mkdir(tmp_path, monkeypatch):
-    monkeypatch.setattr("artemis.config.paths.ROOT_DIR", tmp_path)
-    monkeypatch.delenv("ARTEMIS_TRACES_DIR", raising=False)
-
-    monkeypatch.setattr("artemis.config.paths._use_user_app_dir", lambda: False)
-    assert host_probe.intended_traces_path() == tmp_path / "traces"
-
-    monkeypatch.setattr("artemis.config.paths._use_user_app_dir", lambda: True)
+def test_intended_traces_path_uses_shared_root_without_mkdir(tmp_path, monkeypatch):
+    """诊断只计算统一数据路径，忽略过时的单独 traces 环境变量。"""
     monkeypatch.setattr("artemis.config.paths.get_app_dir", lambda: tmp_path / "app")
+    monkeypatch.setenv("ARTEMIS_TRACES_DIR", str(tmp_path / "old-traces"))
     assert host_probe.intended_traces_path() == tmp_path / "app" / "traces"
-
-    monkeypatch.setenv("ARTEMIS_TRACES_DIR", str(tmp_path / "env-traces"))
-    assert host_probe.intended_traces_path() == tmp_path / "env-traces"
-
-    assert not (tmp_path / "traces").exists()
     assert not (tmp_path / "app").exists()
-    assert not (tmp_path / "env-traces").exists()
 
 
 # --------------------------------------------------------------------------- #

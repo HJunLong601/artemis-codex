@@ -13,9 +13,10 @@ from artemis.utils.visual_location_cache import scope_for_state
 
 @pytest.fixture
 def admission(tmp_path, monkeypatch):
-    path = tmp_path / "cache.sqlite3"
+    path = tmp_path / ".cache" / "visual_locations.sqlite3"
+    path.parent.mkdir(parents=True)
     monkeypatch.setenv("ARTEMIS_VISUAL_LOCATION_CACHE", "1")
-    monkeypatch.setenv("ARTEMIS_VISUAL_LOCATION_CACHE_PATH", str(path))
+    monkeypatch.setattr("artemis.config.paths.get_env_file", lambda: tmp_path / ".env")
     config = VisualLocationCacheConfig()
     ctx = SimpleNamespace(
         device=SimpleNamespace(device_id="test-phone", mobile_platform="android"),

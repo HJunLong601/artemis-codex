@@ -1062,9 +1062,13 @@ class VisualLocationCache(CacheStorage):
 
 
 def configured_cache(ctx=None) -> VisualLocationCache:
+    """创建统一用户目录下的缓存句柄，ctx 可提供当前任务已加载的容量配置。
+
+    所有入口共用 ~/.artemis/.cache/visual_locations.sqlite3；忽略旧的单独
+    数据库路径环境变量，避免 MCP 和后台各写一份。此处不创建数据库。
+    """
     from artemis.config.paths import get_env_file
 
-    default_path = get_env_file().parent / ".cache" / "visual_locations.sqlite3"
-    path = Path(os.getenv("ARTEMIS_VISUAL_LOCATION_CACHE_PATH") or default_path)
+    path = get_env_file().parent / ".cache" / "visual_locations.sqlite3"
     capacity = cache_config_for_context(ctx).capacity_per_device
     return VisualLocationCache(path, capacity)

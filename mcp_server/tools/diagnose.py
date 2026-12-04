@@ -963,11 +963,14 @@ def _last_failed_task(limit: int = 30) -> dict[str, Any] | None:
 
 
 def _collect_logs(host_metadata: dict[str, Any]) -> dict[str, Any]:
-    root = env_utils.get_project_root()
-    stderr_log = os.path.join(root, "scratch", "mcp_stderr.log")
+    from artemis.platform.user_paths import UserDataPaths
+
+    # 与 MCP 启动入口使用同一日志路径，安装位置不再影响诊断记录。
+    root = str(UserDataPaths().logs_dir / "mcp")
+    stderr_log = os.path.join(root, "mcp_stderr.log")
     return {
         "mcp_stderr_log": stderr_log,
-        "mcp_launch_log": os.path.join(root, "scratch", "mcp_launch_debug.log"),
+        "mcp_launch_log": os.path.join(root, "mcp_launch_debug.log"),
         "daemon_log": (host_metadata.get("daemon") or {}).get("log_path"),
         "recent_mcp_errors": _tail_errors(stderr_log),
         "last_failed_task": _last_failed_task(),

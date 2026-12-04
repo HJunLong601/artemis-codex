@@ -21,77 +21,12 @@ import signal
 import tempfile
 import time
 
+from artemis.platform.user_paths import UserDataPaths
 from artemis.platform.base import IPlatform, IPlatformPaths, IPlatformProcess, OSType
 
 
-class LinuxPlatformPaths(IPlatformPaths):
-    """Linux paths adhering to the XDG Base Directory specification with legacy fallbacks."""
-
-    def __init__(self):
-        self._home = Path.home()
-
-    @property
-    def config_dir(self) -> Path:
-        xdg_config = os.getenv("XDG_CONFIG_HOME")
-        if xdg_config:
-            p = Path(xdg_config) / "artemis"
-        else:
-            p = self._home / ".config" / "artemis"
-        p.mkdir(parents=True, exist_ok=True)
-        return p
-
-    @property
-    def data_dir(self) -> Path:
-        # Check custom app dir override first
-        env_dir = os.getenv("ARTEMIS_APP_DIR") or os.getenv("ANTIGRAVITY_APP_DIR")
-        if env_dir:
-            p = Path(env_dir)
-            p.mkdir(parents=True, exist_ok=True)
-            return p
-
-        xdg_data = os.getenv("XDG_DATA_HOME")
-        if xdg_data:
-            p = Path(xdg_data) / "artemis"
-            p.mkdir(parents=True, exist_ok=True)
-            return p
-
-        # Check legacy ~/.gemini/jetski or ~/.artemis directory if it exists
-        legacy_jetski = self._home / ".gemini" / "jetski"
-        if legacy_jetski.exists():
-            return legacy_jetski
-
-        legacy_artemis = self._home / ".artemis"
-        if legacy_artemis.exists():
-            return legacy_artemis
-
-        p = self._home / ".local" / "share" / "artemis"
-        p.mkdir(parents=True, exist_ok=True)
-        return p
-
-    @property
-    def cache_dir(self) -> Path:
-        xdg_cache = os.getenv("XDG_CACHE_HOME")
-        if xdg_cache:
-            p = Path(xdg_cache) / "artemis"
-        else:
-            p = self._home / ".cache" / "artemis"
-        p.mkdir(parents=True, exist_ok=True)
-        return p
-
-    @property
-    def logs_dir(self) -> Path:
-        p = self.data_dir / "logs"
-        p.mkdir(parents=True, exist_ok=True)
-        return p
-
-    def temp_dir(self, subfolder: str | None = None) -> Path:
-        base = Path(tempfile.gettempdir()) / "artemis"
-        target = base / subfolder if subfolder else base
-        target.mkdir(parents=True, exist_ok=True)
-        return target
-
-    def resolve_app_dir(self) -> Path:
-        return self.data_dir
+class LinuxPlatformPaths(UserDataPaths):
+    """Linux 平台沿用统一的 ~/.artemis 数据目录规则。"""
 
 
 class LinuxPlatformProcess(IPlatformProcess):

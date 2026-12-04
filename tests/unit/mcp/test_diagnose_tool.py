@@ -1434,8 +1434,9 @@ def test_hung_device_probe_still_times_out(temp_trace_env, monkeypatch):
 
 def test_logs_surface_recent_errors_and_last_failed_task(temp_trace_env, monkeypatch):
     monkeypatch.setattr(diagnose.env_utils, "get_project_root", lambda: temp_trace_env)
-    scratch = diagnose.Path(temp_trace_env) / "scratch"
-    scratch.mkdir()
+    monkeypatch.setattr("artemis.platform.user_paths.UserDataPaths.logs_dir", property(lambda self: diagnose.Path(temp_trace_env) / "logs"))
+    scratch = diagnose.Path(temp_trace_env) / "logs" / "mcp"
+    scratch.mkdir(parents=True)
     (scratch / "mcp_stderr.log").write_text(
         "info: booted\n\x1b[33mTraceback (most recent call last):\x1b[0m\nModuleNotFoundError: No module named 'x'\nall good\n",
         encoding="utf-8",

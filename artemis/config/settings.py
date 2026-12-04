@@ -154,7 +154,15 @@ class Settings(BaseSettings):
     DATA_ENGINE_DB_PATH: Path = Field(default_factory=get_data_engine_db_path)
     TEMP_PATH: Path = Field(default_factory=get_temp_dir)
 
-    model_config = {"env_file": ".env", "extra": "ignore"}
+    model_config = {"env_file": str(get_env_file()), "extra": "ignore"}
+
+    @model_validator(mode="after")
+    def use_shared_storage_paths(self) -> "Settings":
+        """将任务库、历史和临时目录固定到用户根目录，旧路径环境变量不再分流数据。"""
+        self.TRACES_PATH = get_default_traces_path()
+        self.DATA_ENGINE_DB_PATH = get_data_engine_db_path()
+        self.TEMP_PATH = get_temp_dir()
+        return self
 
     @model_validator(mode="after")
     def fallback_api_keys(self) -> "Settings":

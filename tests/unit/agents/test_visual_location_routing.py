@@ -15,7 +15,7 @@ import artemis.agents.object_detector.object_detector as detector
 @pytest.fixture
 def environment(tmp_path, monkeypatch):
     monkeypatch.setenv("ARTEMIS_VISUAL_LOCATION_CACHE", "1")
-    monkeypatch.setenv("ARTEMIS_VISUAL_LOCATION_CACHE_PATH", str(tmp_path / "locations.sqlite3"))
+    monkeypatch.setattr("artemis.config.paths.get_env_file", lambda: tmp_path / ".env")
     path = tmp_path / "screen.png"
     Image.new("RGB", (100, 200), "white").save(path)
     state = State.initial("Open the verified settings screen")

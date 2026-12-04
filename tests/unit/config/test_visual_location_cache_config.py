@@ -27,8 +27,9 @@ def test_jsonc_capacity_reaches_sdk_and_cache_without_environment_override(tmp_p
         ),
         encoding="utf-8",
     )
-    monkeypatch.setenv("ARTEMIS_ARTEMIS_JSONC", str(config_path))
-    monkeypatch.setenv("ARTEMIS_VISUAL_LOCATION_CACHE_PATH", str(tmp_path / "locations.sqlite3"))
+    # 配置入口统一读用户目录；测试将用户根目录隔离到临时路径。
+    monkeypatch.setattr("artemis.config.paths.get_app_dir", lambda: tmp_path)
+    monkeypatch.setattr("artemis.config.paths.get_env_file", lambda: tmp_path / ".env")
     monkeypatch.setenv("ARTEMIS_VISUAL_LOCATION_CACHE_CAPACITY", "999")
     assert configured_cache().capacity == 17
     sdk_config = AgentConfigBuilder().build(validate_profiles=False)

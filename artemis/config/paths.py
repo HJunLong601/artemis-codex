@@ -38,7 +38,7 @@ from artemis.resources import get_bundled_config_path
 
 # Project root directory (3 levels up from artemis/config/paths.py)
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
-CONFIG_DIR = ROOT_DIR / "config"
+CONFIG_DIR = platform.paths.config_dir
 
 
 def is_frozen_bundle() -> bool:
@@ -57,45 +57,27 @@ def is_source_checkout() -> bool:
 
 
 def _use_user_app_dir() -> bool:
-    """Return whether mutable runtime state belongs in the PAL user directory."""
-    return (
-        is_frozen_bundle()
-        or not is_source_checkout()
-        or os.getenv(ENV_ARTEMIS_USE_USER_DIR) == "true"
-        or bool(os.getenv(ENV_ARTEMIS_APP_DIR))
-        or bool(os.getenv(ENV_ANTIGRAVITY_APP_DIR))
-    )
+    """兼容旧调用方；所有安装和运行方式现在均使用用户数据目录。"""
+    return True
 
 
 def get_app_dir() -> Path:
-    """Returns the central application directory for ARTEMIS configurations, DBs, and traces.
+    """返回当前用户唯一的 ~/.artemis，不随源码、wheel 或工作目录变化。"""
+    from artemis.platform.migration import ensure_user_data
 
-    Order of precedence:
-    1. ARTEMIS_APP_DIR or ANTIGRAVITY_APP_DIR environment variable.
-    2. Legacy ~/.gemini/jetski or ~/.artemis directory if it exists.
-    3. OS-standard data directory via Platform Abstraction Layer (PAL).
-    """
-    return platform.paths.resolve_app_dir()
+    root = platform.paths.resolve_app_dir()
+    ensure_user_data(root, ROOT_DIR if is_source_checkout() else None)
+    return root
 
 
 def get_env_file() -> Path:
-    """Return the canonical writable dotenv file for this installation mode."""
-    return get_app_dir() / ".env" if _use_user_app_dir() else ROOT_DIR / ".env"
+    """返回唯一可写凭据文件 ~/.artemis/.env，不读取工程内的私有配置。"""
+    return get_app_dir() / ".env"
 
 
 def get_default_traces_path() -> Path:
-    """Returns default traces directory.
-
-    Uses user app dir when running as a frozen binary or when app dir env is set.
-    """
-    env_traces = os.getenv(ENV_ARTEMIS_TRACES_DIR)
-    if env_traces:
-        traces_dir = Path(env_traces)
-    elif _use_user_app_dir():
-        traces_dir = get_app_dir() / "traces"
-    else:
-        traces_dir = ROOT_DIR / "traces"
-
+    """返回并创建 ~/.artemis/traces，所有任务和后台共用同一历史库。"""
+    traces_dir = get_app_dir() / "traces"
     traces_dir.mkdir(parents=True, exist_ok=True)
     return traces_dir
 
@@ -123,77 +105,38 @@ def get_data_engine_db_path() -> Path:
 
 
 def get_ipc_port_file() -> Path:
-    """Returns the location of the IPC port synchronization file."""
-    app_dir_file = get_app_dir() / IPC_PORT_FILENAME
-    if _use_user_app_dir() or app_dir_file.exists():
-        return app_dir_file
-    return ROOT_DIR / IPC_PORT_FILENAME
+    """返回唯一 IPC 端口文件，源码运行也不会在工程目录另写副本。"""
+    return get_app_dir() / IPC_PORT_FILENAME
 
 
 def get_ls_address_file() -> Path:
-    """Returns the location of the Language Server address synchronization file."""
-    app_dir_file = get_app_dir() / LS_ADDRESS_FILENAME
-    if _use_user_app_dir() or app_dir_file.exists():
-        return app_dir_file
-    return ROOT_DIR / LS_ADDRESS_FILENAME
+    """返回用户数据根目录中的语言服务地址文件。"""
+    return get_app_dir() / LS_ADDRESS_FILENAME
 
 
 def get_server_info_file() -> Path:
-    """Returns the location of the Artemis server metadata file."""
-    app_dir_file = get_app_dir() / SERVER_INFO_FILENAME
-    if _use_user_app_dir() or app_dir_file.exists():
-        return app_dir_file
-    return ROOT_DIR / SERVER_INFO_FILENAME
+    """返回用户数据根目录中的后台进程信息文件。"""
+    return get_app_dir() / SERVER_INFO_FILENAME
 
 
 def get_config_path(filename: str, default_bundled_path: Path | None = None) -> Path:
-    """Resolve a configuration file path across env vars, config dir, project dir, app dir, and bundles.
+    """读取唯一用户配置；filename 是单个文件名，禁止越出用户目录。
 
-    Resolution Order:
-    1. Environment variable override: `ARTEMIS_<FILENAME_UPPER>`
-    2. Central `config/` directory: `<ROOT_DIR>/config/<filename>`
-    3. Project root directory: `<ROOT_DIR>/<filename>`
-    4. User application/config directory via PAL: `<CONFIG_DIR>/<filename>` or `<APP_DIR>/<filename>`
-    5. Custom bundled path, then the immutable template included in the wheel
+    已有用户配置时始终读取它；首次使用可读取只读发行模板，保存时写入用户目录。
+    default_bundled_path 是无发行包资源时的只读模板；缺少模板抛出
+    FileNotFoundError，不再从项目目录或操作系统历史目录读取可写配置。
     """
-    env_var = f"ARTEMIS_{filename.upper().replace('.', '_').replace('-', '_')}"
-    env_path_str = os.getenv(env_var)
-    if env_path_str:
-        env_path = Path(env_path_str)
-        if env_path.exists():
-            return env_path
-
-    # Check config/ directory
-    config_dir_path = CONFIG_DIR / filename
-    if config_dir_path.exists():
-        return config_dir_path
-
-    # Check project root directory
-    project_path = ROOT_DIR / filename
-    if project_path.exists():
-        return project_path
-
-    # Check user PAL config directory
-    pal_config_path = platform.paths.config_dir / filename
-    if pal_config_path.exists():
-        return pal_config_path
-
-    # Check user app directory
-    app_dir_path = get_app_dir() / filename
-    if app_dir_path.exists():
-        return app_dir_path
-
-    # Explicit and wheel-bundled defaults are immutable last-resort templates.
-    if default_bundled_path and default_bundled_path.exists():
-        return default_bundled_path
-    bundled_path = get_bundled_config_path(filename)
-    if bundled_path is not None:
-        return bundled_path
-
-    raise FileNotFoundError(
-        f"Configuration file '{filename}' not found in config dir ({config_dir_path}), "
-        f"project root ({project_path}), app dir ({app_dir_path}), or bundled resources."
-    )
+    if Path(filename).name != filename or filename in (".", ".."):
+        raise ValueError("Configuration filename must not contain directories")
+    target = get_app_dir() / filename
+    if target.exists():
+        return target
+    template = get_bundled_config_path(filename)
+    if template is None:
+        template = default_bundled_path or (ROOT_DIR / "config" / filename)
+    if not template.is_file():
+        raise FileNotFoundError(f"No default template for ARTEMIS configuration: {filename}")
+    return template
 
 
 GLOBAL_APP_DIR = get_app_dir()
@@ -202,7 +145,7 @@ GLOBAL_JETSKI_DIR = GLOBAL_APP_DIR  # Backward-compatibility alias
 
 def get_pause_file() -> Path:
     """Returns the central pause signal file path."""
-    return get_app_dir() / PAUSE_FILENAME if _use_user_app_dir() else ROOT_DIR / PAUSE_FILENAME
+    return get_app_dir() / PAUSE_FILENAME
 
 
 def get_replay_dir() -> Path:

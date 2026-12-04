@@ -36,10 +36,9 @@ try:
     global_env = os.path.join(app_dir, ".env")
     if os.path.exists(global_env):
         load_dotenv(global_env)
-    else:
-        load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
-except Exception:
-    load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
+except ImportError:
+    # 缺少运行包时不回退工程私有 .env，避免后台与 CLI 使用不同凭据。
+    pass
 
 from artemis.context import DevicePlatform
 from artemis.runtime import device_registry, normalize_device_request, trace_store
@@ -75,43 +74,13 @@ async def _initialize_agent(
 
 
 def resolve_profile_file() -> str | None:
-    """Resolves the LLM configuration profile across multiple locations."""
-    candidates = []
-    artemis_config_dir = os.getenv("ARTEMIS_CONFIG_DIR")
-    if artemis_config_dir:
-        candidates.extend(
-            [
-                os.path.join(artemis_config_dir, "llm-config.override.jsonc"),
-                os.path.join(artemis_config_dir, "llm-config.json"),
-            ]
-        )
-    try:
-        # Deliberate guarded import mirroring the module-level bootstrap above:
-        # profile resolution must degrade to repo-relative candidates when the
-        # artemis config package cannot be loaded.
-        from artemis.config.paths import get_app_dir
+    """读取统一用户目录中的兼容模型配置；不存在时返回 None 使用默认路由。"""
+    from artemis.config.paths import get_app_dir
 
-        app_dir = str(get_app_dir())
-        candidates.extend(
-            [
-                os.path.join(app_dir, "llm-config.override.jsonc"),
-                os.path.join(app_dir, "llm-config.json"),
-            ]
-        )
-    except (ImportError, OSError):
-        pass
-
-    candidates.extend(
-        [
-            os.path.join(PROJECT_ROOT, "llm-config.override.jsonc"),
-            os.path.join(PROJECT_ROOT, "llm-config.json"),
-            os.path.join(PROJECT_ROOT, "config", "llm-config.json"),
-        ]
-    )
-
-    for cand in candidates:
-        if os.path.exists(cand):
-            return cand
+    for name in ("llm-config.override.jsonc", "llm-config.json"):
+        candidate = get_app_dir() / name
+        if candidate.is_file():
+            return str(candidate)
     return None
 
 

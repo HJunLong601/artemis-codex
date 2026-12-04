@@ -42,7 +42,10 @@ def _rotate_log(path: str, max_bytes: int = _LOG_MAX_BYTES) -> None:
 
 
 try:
-    _mcp_log_dir = os.path.join(PROJECT_ROOT, "scratch")
+    from artemis.platform.user_paths import UserDataPaths
+
+    # MCP 日志与后台日志共用用户数据根目录，升级安装包不会丢失诊断记录。
+    _mcp_log_dir = str(UserDataPaths().logs_dir / "mcp")
     os.makedirs(_mcp_log_dir, exist_ok=True)
 
     _launch_log = os.path.join(_mcp_log_dir, "mcp_launch_debug.log")

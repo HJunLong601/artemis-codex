@@ -106,6 +106,11 @@ def spawn_daemon(
     chain never holds a lock on ``Scripts/artemis.exe`` — on Windows, a resident
     shim blocks ``uv sync``/reinstalls with "os error 32" until it exits.
     """
+    # restart 在旧后台停止后重试静默迁移，避免把大量历史文件复制时间算成启动超时。
+    from artemis.config.paths import get_app_dir, is_source_checkout
+    from artemis.platform.migration import ensure_user_data
+
+    ensure_user_data(get_app_dir(), ROOT_DIR if is_source_checkout() else None, retry=True)
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONUTF8"] = "1"

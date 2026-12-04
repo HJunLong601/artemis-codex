@@ -175,22 +175,10 @@ def directory_is_writable(path: Path) -> tuple[bool, str | None]:
 
 
 def intended_traces_path() -> Path:
-    """Return the traces directory the settings loader *would* pick, without creating it.
-
-    Mirrors the selection order of :func:`artemis.config.paths.get_default_traces_path`
-    (``ARTEMIS_TRACES_DIR`` env, else the user app dir when the install mode
-    keeps mutable state there, else ``ROOT_DIR/traces``) minus its ``mkdir``.
-    Used only when that function raised, so the probe can still name the
-    offending directory in its FAIL result instead of crashing.
-    """
+    """只计算统一用户目录中的 traces，诊断不可写目录时不创建文件。"""
     from artemis.config import paths as artemis_paths
 
-    env_traces = os.getenv(artemis_paths.ENV_ARTEMIS_TRACES_DIR)
-    if env_traces:
-        return Path(env_traces)
-    if artemis_paths._use_user_app_dir():
-        return artemis_paths.get_app_dir() / "traces"
-    return Path(artemis_paths.ROOT_DIR) / "traces"
+    return artemis_paths.get_app_dir() / "traces"
 
 
 def resolve_traces_dir() -> tuple[Path, str | None]:
@@ -300,8 +288,7 @@ class IntegrationHostProbe(BaseProbe):
                     action_type="hint",
                     label="Fix Traces Directory",
                     payload=(
-                        f"Make {traces_dir} writable for the user running the MCP server, or point "
-                        "ARTEMIS_TRACES_DIR at a writable directory in the MCP server's env block, "
+                        f"Make {traces_dir} writable for the user running the MCP server, "
                         "then restart the MCP server."
                     ),
                 )
