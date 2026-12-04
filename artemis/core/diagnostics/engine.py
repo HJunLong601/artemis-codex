@@ -23,6 +23,8 @@ from typing import Any
 from artemis.core.diagnostics.adb_server_connection import adb_server_connection
 from artemis.core.diagnostics.probes.adb_probe import AdbDeviceProbe
 from artemis.core.diagnostics.probes.base import BaseProbe
+from artemis.core.diagnostics.probes.ios_probe import IosDeviceProbe
+from artemis.context import DevicePlatform
 from artemis.core.diagnostics.probes.credentials_probe import (
     LLMCredentialsProbe,
     VisionOCRProbe,
@@ -68,6 +70,7 @@ class ReadinessEngine:
         self._ocr_probe = VisionOCRProbe()
         self._adb_probe = AdbDeviceProbe()
         self._report_cache: SystemReadinessReport | None = None
+        self._report_target: tuple[DevicePlatform, str | None] | None = None
         self._report_cache_time = 0.0
         self._report_cache_generation = -1
         self._report_revision = 0
@@ -126,8 +129,12 @@ class ReadinessEngine:
         self._report_cache_time = 0.0
         self._report_cache_generation = -1
 
-    def _cached_report(self, max_age_seconds: float) -> SystemReadinessReport | None:
+    def _cached_report(
+        self, max_age_seconds: float, target: tuple[DevicePlatform, str | None]
+    ) -> SystemReadinessReport | None:
         if self._report_cache is None:
+            return None
+        if self._report_target != target:
             return None
         if self._report_cache_generation != self._cache_generation:
             return None
@@ -140,6 +147,8 @@ class ReadinessEngine:
         categories: list[ProbeCategory] | None = None,
         *,
         force_refresh: bool = False,
+        device_platform: DevicePlatform = DevicePlatform.ANDROID,
+        device_serial: str | None = None,
     ) -> SystemReadinessReport:
         """Return a coalesced readiness snapshot.
 
@@ -150,9 +159,10 @@ class ReadinessEngine:
         device check.
         """
         cacheable = categories is None
+        target = (device_platform, device_serial)
         request_revision = self._report_revision
         if cacheable and not force_refresh:
-            cached = self._cached_report(self._REPORT_CACHE_TTL_SECONDS)
+            cached = self._cached_report(self._REPORT_CACHE_TTL_SECONDS, target)
             if cached is not None:
                 return cached
 
@@ -163,11 +173,11 @@ class ReadinessEngine:
             # Windows can return the same clock tick for two sequential calls,
             # which must not make a later forced refresh reuse the old report.
             if cacheable and self._report_revision != request_revision:
-                cached = self._cached_report(float("inf"))
+                cached = self._cached_report(float("inf"), target)
                 if cached is not None:
                     return cached
             if cacheable and not force_refresh:
-                cached = self._cached_report(self._REPORT_CACHE_TTL_SECONDS)
+                cached = self._cached_report(self._REPORT_CACHE_TTL_SECONDS, target)
                 if cached is not None:
                     return cached
 
@@ -176,25 +186,33 @@ class ReadinessEngine:
                 self._adb_probe.invalidate_enrichment_cache()
 
             build_generation = self._cache_generation
-            report = await self._build_report(categories)
+            report = await self._build_report(categories, device_platform, device_serial)
             # If a device/configuration change happened during the scan, return
             # this result only to its original caller and never publish it as the
             # shared snapshot for later requests.
             if cacheable and build_generation == self._cache_generation:
                 self._report_cache = report.model_copy(deep=True)
+                self._report_target = target
                 self._report_cache_time = time.monotonic()
                 self._report_cache_generation = build_generation
                 self._report_revision += 1
             return report
 
     async def _build_report(
-        self, categories: list[ProbeCategory] | None = None
+        self,
+        categories: list[ProbeCategory] | None = None,
+        device_platform: DevicePlatform = DevicePlatform.ANDROID,
+        device_serial: str | None = None,
     ) -> SystemReadinessReport:
         """Execute the underlying probes and compile an uncached report."""
+        probes = list(self._probes.values())
+        if device_platform == DevicePlatform.IOS:
+            probes = [
+                probe for probe in probes if probe.probe_id not in {"android_adb", "toolchain"}
+            ]
+            probes.append(IosDeviceProbe(device_serial))
         target_probes = [
-            probe
-            for probe in self._probes.values()
-            if categories is None or probe.category in categories
+            probe for probe in probes if categories is None or probe.category in categories
         ]
 
         # Concurrently execute probes. A probe that raises must not take the
@@ -218,9 +236,12 @@ class ReadinessEngine:
         passed_blockers = [r for r in blockers if r.status == ProbeStatus.PASS]
         overall_ready = len(blockers) > 0 and len(blockers) == len(passed_blockers)
 
-        # Extract active device info from ADB probe metadata if available
+        # Read the selected platform's device, so an Android snapshot cannot select an iPhone.
         active_device: DeviceInfo | None = None
-        adb_result = next((r for r in results if r.id == "android_adb"), None)
+        device_probe_id = (
+            "ios_device_driver" if device_platform == DevicePlatform.IOS else "android_adb"
+        )
+        adb_result = next((r for r in results if r.id == device_probe_id), None)
         if adb_result and adb_result.metadata.get("active_device"):
             try:
                 active_device = DeviceInfo(**adb_result.metadata["active_device"])
@@ -233,6 +254,7 @@ class ReadinessEngine:
 
         return SystemReadinessReport(
             overall_ready=overall_ready,
+            device_platform=device_platform.value,
             blocker_count=len(blockers),
             passed_blocker_count=len(passed_blockers),
             probes=results,
@@ -255,6 +277,32 @@ class ReadinessEngine:
                 f"[ReadinessEngine] Probe '{probe.probe_id}' did not finish within"
                 f" {ReadinessEngine.PROBE_TIMEOUT_SECONDS:.0f}s; reporting it as FAIL."
             )
+            description = (
+                f"The '{probe.probe_id}' check did not finish within"
+                f" {ReadinessEngine.PROBE_TIMEOUT_SECONDS:.0f}s."
+            )
+            if probe.probe_id == "ios_device_driver":
+                description += (
+                    " Check the selected Xcode installation and reconnect the iOS device."
+                )
+                actions = [
+                    ProbeAction(
+                        action_type="hint",
+                        label="Retry iOS device discovery",
+                        payload="Check Xcode, unlock and reconnect the iPhone, then refresh device status.",
+                    )
+                ]
+            else:
+                description += (
+                    " A hung ADB server is the usual cause: restart it and run the diagnosis again."
+                )
+                actions = [
+                    ProbeAction(
+                        action_type="command",
+                        label="Restart ADB",
+                        payload="adb kill-server && adb start-server",
+                    )
+                ]
             return ProbeResult(
                 id=probe.probe_id,
                 category=probe.category,
@@ -262,18 +310,8 @@ class ReadinessEngine:
                 status=ProbeStatus.FAIL,
                 is_blocker=probe.is_blocker,
                 summary="Probe timed out",
-                description=(
-                    f"The '{probe.probe_id}' check did not finish within"
-                    f" {ReadinessEngine.PROBE_TIMEOUT_SECONDS:.0f}s. A hung ADB server is the"
-                    " usual cause: restart it and run the diagnosis again."
-                ),
-                actions=[
-                    ProbeAction(
-                        action_type="command",
-                        label="Restart ADB",
-                        payload="adb kill-server && adb start-server",
-                    ),
-                ],
+                description=description,
+                actions=actions,
                 metadata={
                     "exception_type": "TimeoutError",
                     "timeout_seconds": ReadinessEngine.PROBE_TIMEOUT_SECONDS,

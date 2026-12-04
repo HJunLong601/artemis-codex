@@ -24,6 +24,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, SecretStr, StrictInt, field_validator
 
 from artemis.core.diagnostics import readiness_engine
+from artemis.context import DevicePlatform
 from artemis.core.diagnostics.adb_server_connection import (
     InvalidAdbServerEndpoint,
     adb_server_connection,
@@ -102,8 +103,16 @@ class SelectDeviceRequest(BaseModel):
 
 
 @router.get("/readiness", response_model=SystemReadinessReport)
-async def get_system_readiness(force: bool = False) -> SystemReadinessReport:
+async def get_system_readiness(
+    force: bool = False,
+    device_platform: DevicePlatform = DevicePlatform.ANDROID,
+    device_serial: str | None = None,
+) -> SystemReadinessReport:
     """Execute all diagnostic probes and return a comprehensive system readiness report."""
+    if device_platform == DevicePlatform.IOS:
+        return await readiness_engine.run_all(
+            force_refresh=force, device_platform=device_platform, device_serial=device_serial
+        )
     return await readiness_engine.run_all(force_refresh=force)
 
 

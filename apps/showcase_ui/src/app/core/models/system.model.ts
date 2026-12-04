@@ -26,6 +26,9 @@ export interface ProbeAction {
 
 export interface DeviceInfo {
   serial: string;
+  platform?: 'android' | 'ios';
+  name?: string | null;
+  os_version?: string | null;
   state: string;
   model: string | null;
   product: string | null;
@@ -85,6 +88,7 @@ export interface ProbeResult {
 }
 
 export interface SystemReadinessReport {
+  device_platform?: 'android' | 'ios';
   overall_ready: boolean;
   blocker_count: number;
   passed_blocker_count: number;

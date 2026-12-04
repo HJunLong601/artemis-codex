@@ -72,7 +72,7 @@ export class TaskSourceGroupSelectComponent {
   /** 当前已连接的 Android 序列号，无设备时不呈现选择器。 */
   protected readonly deviceSerial = computed(() => {
     const device = this.system.activeDevice();
-    return device?.state === 'device' ? device.serial : undefined;
+    return this.system.devicePlatform() === 'android' && device?.state === 'device' ? device.serial : undefined;
   });
   /** 任务提交读取的快照，设备此刻已切换时立即返回空值。 */
   readonly selection = computed(() => {

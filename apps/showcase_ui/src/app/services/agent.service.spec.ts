@@ -6,6 +6,7 @@ import { AgentService } from './agent.service';
 describe('AgentService live LLM retry timeline', () => {
   function createServiceWithoutPolling(): AgentService {
     const service = Object.create(AgentService.prototype) as AgentService;
+    (service as any).system = { taskDevice: () => ({}) };
     service.sessionLogs = signal<any[]>([]);
     service.isSessionContentLoading = signal(false);
     service.startupProgressBySession = signal({});
@@ -244,6 +245,20 @@ describe('AgentService live LLM retry timeline', () => {
     service.runTask('test goal').subscribe();
 
     expect(selectSpy).toHaveBeenCalledWith('new-session', false);
+  });
+
+  it('sends the selected iPhone identity to the normal task endpoint', () => {
+    const service = createServiceWithoutPolling();
+    const post = jasmine.createSpy('post').and.returnValue(of({ status: 'started', tasks: [] }));
+    (service as any).http = { post };
+    (service as any).system = { taskDevice: () => ({ device_platform: 'ios', device_serial: 'PHONE-1' }) };
+    spyOn(service, 'clearUserPinnedSession');
+
+    service.runTask('Open Settings').subscribe();
+
+    expect(post.calls.mostRecent().args[1]).toEqual({
+      goal: 'Open Settings', profile: 'flash', device_platform: 'ios', device_serial: 'PHONE-1'
+    });
   });
 
   it('keeps the paused state when the backend says there is nothing to resume', () => {

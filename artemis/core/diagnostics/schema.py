@@ -48,9 +48,12 @@ class ProbeAction(BaseModel):
 
 
 class DeviceInfo(BaseModel):
-    """Structured Android device / emulator metadata."""
+    """Structured metadata for the selected Android or iOS device."""
 
     serial: str = Field(description="Device serial number or emulator port ID (e.g. emulator-5554)")
+    platform: Literal["android", "ios"] = "android"
+    name: str | None = None
+    os_version: str | None = None
     state: str = Field(
         default="device", description="Connection state ('device', 'unauthorized', 'offline')"
     )
@@ -102,6 +105,7 @@ class SystemReadinessReport(BaseModel):
     """Aggregated system readiness report across all probes."""
 
     overall_ready: bool = Field(description="True if all blocker probes are passing")
+    device_platform: Literal["android", "ios"] = "android"
     blocker_count: int = Field(description="Total count of required blocker probes")
     passed_blocker_count: int = Field(
         description="Count of required blocker probes currently passing"

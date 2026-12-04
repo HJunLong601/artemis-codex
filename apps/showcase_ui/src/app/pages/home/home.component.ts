@@ -376,6 +376,16 @@ export class HomeComponent implements OnInit, OnDestroy {
   public pythonProbe = computed(() => this.systemService.pythonProbe());
   public configProbe = computed(() => this.systemService.configProbe());
   public adbProbe = computed(() => this.systemService.adbProbe());
+  public devicePlatform = this.systemService.devicePlatform;
+  public deviceProbe = this.systemService.deviceProbe;
+
+  public setDevicePlatform(platform: 'android' | 'ios'): void {
+    this.systemService.setDevicePlatform(platform);
+  }
+
+  public selectIosDevice(serial: string): void {
+    this.systemService.selectIosDevice(serial);
+  }
   public llmProbe = computed(() => this.systemService.llmProbe());
   public geminiProbe = computed(() => this.systemService.geminiProbe());
   public ocrProbe = computed(() => this.systemService.ocrProbe());

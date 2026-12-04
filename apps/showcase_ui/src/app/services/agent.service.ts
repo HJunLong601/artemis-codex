@@ -17,6 +17,7 @@
 import { Injectable, signal, inject, computed, DestroyRef, NgZone } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Observable } from 'rxjs';
+import { SystemService } from './system.service';
 
 import { Session, ModelInfo, TaskQueueItem, AgentStatusResponse, SessionUsage } from '../core/models/session.model';
 import { ProTuningDefaults, ProTuningOptions } from '../core/models/pro-tuning.model';
@@ -77,6 +78,7 @@ interface SessionVideoResponse {
 })
 export class AgentService {
   private http = inject(HttpClient);
+  private system = inject(SystemService);
   private zone = inject(NgZone);
   private activePauseCardKey: string | null = null;
 
@@ -438,7 +440,7 @@ export class AgentService {
         timestamp: Date.now() / 1000
       };
       this.pendingStartupProgress.set([submittedEvent]);
-      const payload: any = { goal, profile };
+      const payload: any = { goal, profile, ...this.system.taskDevice() };
       if (expectedOutput && expectedOutput.trim()) {
         payload.expected_output = expectedOutput.trim();
       }
@@ -457,13 +459,14 @@ export class AgentService {
         ? this.http.post<any>('/api/run', {
           ...payload,
           source_group_id: sourceGroup.id,
+          device_platform: 'android',
           device_serial: sourceGroup.deviceSerial,
         }, { headers: { 'X-Artemis-App-Project-Intent': 'run' } })
         : this.http.post<any>('/api/run', payload);
       request.subscribe({
         next: (res) => {
           // 设备在选组后断开时，队列可返回 HTTP 200 的业务拒绝；保留表单让用户处理。
-          if (sourceGroup && res?.status === 'rejected') {
+          if (res?.status === 'rejected') {
             this.pendingStartupProgress.set([]);
             obs.error({ error: { detail: res.error } });
             return;

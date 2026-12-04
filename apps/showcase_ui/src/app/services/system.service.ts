@@ -49,6 +49,7 @@ export class SystemService {
     return s === 'starting' || s === 'waiting_for_adb' || s === 'booting';
   });
   public lastCheckedTime = signal<Date | null>(null);
+  public devicePlatform = signal<'android' | 'ios'>('android');
   private emulatorPollTimer: any = null;
 
   // Probe lookups
@@ -56,6 +57,8 @@ export class SystemService {
   public configProbe = computed(() => this.probes().find(p => p.id === 'system_config') || null);
   public toolchainProbe = computed(() => this.probes().find(p => p.id === 'toolchain') || null);
   public adbProbe = computed(() => this.probes().find(p => p.id === 'android_adb') || null);
+  public deviceProbe = computed(() => this.probes().find(p =>
+    p.id === (this.devicePlatform() === 'ios' ? 'ios_device_driver' : 'android_adb')) || null);
   public llmProbe = computed(() => this.probes().find(p => p.id === 'gemini_api_key' || p.id === 'llm_api_key') || null);
   public geminiProbe = computed(() => this.llmProbe());
   public ocrProbe = computed(() => this.probes().find(p => p.id === 'vision_ocr_key' || p.id === 'ocr_api_key') || null);
@@ -83,8 +86,8 @@ export class SystemService {
     const tc = this.toolchainProbe();
     const pyOk = py?.status === 'pass';
     const cfgOk = cfg?.status === 'pass';
-    const adbInstalled = adb?.metadata?.['installed'] ?? (adb?.status !== 'fail');
-    const tcOk = tc?.status === 'pass' || tc?.is_blocker === false;
+    const adbInstalled = this.devicePlatform() === 'ios' || (adb?.metadata?.['installed'] ?? (adb?.status !== 'fail'));
+    const tcOk = this.devicePlatform() === 'ios' || tc?.status === 'pass' || tc?.is_blocker === false;
     return pyOk && cfgOk && adbInstalled && tcOk;
   });
 
@@ -99,8 +102,7 @@ export class SystemService {
   });
 
   public isDeviceReady = computed(() => {
-    const adb = this.adbProbe();
-    return adb?.status === 'pass';
+    return this.deviceProbe()?.status === 'pass';
   });
 
   // Step-level counting matching the 3-step onboarding guide
@@ -121,13 +123,18 @@ export class SystemService {
   public passedBlockerCount = computed(() => this.passedStepCount());
   public probes = computed(() => this.readinessReport()?.probes ?? []);
   private selectedDeviceSerial = signal<string | null>(null);
+  public taskDevice = computed(() => this.devicePlatform() === 'ios'
+    ? { device_platform: 'ios', device_serial: this.selectedDeviceSerial() ?? this.activeDevice()?.serial }
+    : {});
   private removedDeviceSerials = signal<string[]>([]);
   public activeDevice = computed(() => {
     const devices = this.connectedDevices();
     const selected = devices.find(d => d.serial === this.selectedDeviceSerial());
     if (selected) return selected;
     const reported = this.readinessReport()?.active_device;
-    return reported && !this.removedDeviceSerials().includes(reported.serial) ? reported : devices.find(d => d.state === 'device') ?? null;
+    if (reported && !this.removedDeviceSerials().includes(reported.serial)) return reported;
+    if (this.devicePlatform() === 'ios') return null;
+    return devices.find(d => d.state === 'device') ?? null;
   });
   public osType = computed<'linux' | 'darwin' | 'windows'>(() => {
     const raw = this.readinessReport()?.os_type;
@@ -147,7 +154,7 @@ export class SystemService {
 
   // Device list from metadata
   public connectedDevices = computed<DeviceInfo[]>(() => {
-    const meta = this.adbProbe()?.metadata;
+    const meta = this.deviceProbe()?.metadata;
     if (meta && Array.isArray(meta['devices'])) {
       return (meta['devices'] as DeviceInfo[]).filter(device => !this.removedDeviceSerials().includes(device.serial));
     }
@@ -173,6 +180,7 @@ export class SystemService {
 
   private pollingTimer: any = null;
   private readinessRequest$: Observable<SystemReadinessReport> | null = null;
+  private readinessRequestTarget = '';
   private zone = inject(NgZone);
   private lastAppliedReportJson: string | null = null;
   private onVisibilityChange = () => {
@@ -242,16 +250,25 @@ export class SystemService {
 
     // Share one request across initialization, focus events, polling, and manual
     // refreshes. This prevents a slow probe from creating an unbounded queue.
-    if (this.readinessRequest$) {
+    const platform = this.devicePlatform();
+    const serial = platform === 'ios' ? this.selectedDeviceSerial() : null;
+    const target = `${platform}:${serial ?? ''}`;
+    if (this.readinessRequest$ && this.readinessRequestTarget === target) {
       return this.readinessRequest$;
     }
 
+    const params: Record<string, string | boolean> = {};
+    if (forceRefresh) params['force'] = true;
+    if (platform === 'ios') params['device_platform'] = platform;
+    if (serial) params['device_serial'] = serial;
     const request$ = this.http.get<SystemReadinessReport>('/api/system/readiness', {
-      params: forceRefresh ? { force: true } : {}
+      params
     }).pipe(
       tap({
         next: (report) => {
-          this.applyReadinessReport(report);
+          if (this.readinessRequest$ === request$) {
+            this.applyReadinessReport(report);
+          }
         },
         error: (err) => {
           console.error('Failed to fetch system readiness:', err);
@@ -260,25 +277,42 @@ export class SystemService {
       finalize(() => {
         if (this.readinessRequest$ === request$) {
           this.readinessRequest$ = null;
+          this.isLoading.set(false);
         }
-        this.isLoading.set(false);
       }),
       shareReplay({ bufferSize: 1, refCount: false })
     );
     this.readinessRequest$ = request$;
+    this.readinessRequestTarget = target;
     return request$;
+  }
+
+  public setDevicePlatform(platform: 'android' | 'ios'): void {
+    if (platform === this.devicePlatform()) return;
+    this.devicePlatform.set(platform);
+    this.selectedDeviceSerial.set(null);
+    this.readinessReport.set(null);
+    this.fetchReadiness().subscribe({ error: () => {} });
+  }
+
+  public selectIosDevice(serial: string): void {
+    if (this.devicePlatform() !== 'ios') return;
+    this.selectedDeviceSerial.set(serial || null);
+    this.readinessReport.set(null);
+    this.fetchReadiness().subscribe({ error: () => {} });
   }
 
   private applyReadinessReport(report: SystemReadinessReport): void {
     const current = this.readinessReport();
-    if (current && report.timestamp < current.timestamp) {
+    if ((report.device_platform ?? 'android') !== this.devicePlatform()
+        || current && report.timestamp < current.timestamp) {
       return;
     }
     this.lastCheckedTime.set(new Date(report.timestamp * 1000));
     // A poll usually returns an identical report; setting a new object anyway
     // would cascade through every probe computed for no visible change.
     const serialized = JSON.stringify({ ...report, timestamp: 0 });
-    if (serialized === this.lastAppliedReportJson) {
+    if (current && serialized === this.lastAppliedReportJson) {
       return;
     }
     this.lastAppliedReportJson = serialized;

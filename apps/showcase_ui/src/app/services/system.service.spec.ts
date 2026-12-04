@@ -131,6 +131,67 @@ describe('SystemService readiness polling', () => {
     request.flush(report(30));
   });
 
+  it('uses iOS readiness without requiring ADB or scrcpy and routes the selected iPhone', () => {
+    service.setDevicePlatform('ios');
+    const request = http.expectOne(req => req.params.get('device_platform') === 'ios');
+    const device = {
+      serial: 'PHONE-1', platform: 'ios' as const, state: 'ready', name: 'iPhone', model: null,
+      product: null, os_version: '27.0', android_version: null, screen_resolution: null,
+      is_locked: null, is_emulator: false
+    };
+    const ready = { ...report(1), device_platform: 'ios' as const, active_device: device,
+      probes: ['python_runtime', 'system_config', 'gemini_api_key', 'ios_device_driver'].map(id => ({
+        id, category: 'runtime' as const, title: id, status: 'pass' as const, is_blocker: true,
+        summary: '', description: '', metadata: id === 'ios_device_driver' ? { devices: [device] } : {}, actions: []
+      })) };
+    request.flush(ready);
+    expect(service.isReady()).toBeTrue();
+    expect(service.connectedDevices()[0].serial).toBe('PHONE-1');
+    expect(service.taskDevice()).toEqual({ device_platform: 'ios', device_serial: 'PHONE-1' });
+
+    service.selectIosDevice('PHONE-1');
+    http.expectOne(req => req.params.get('device_serial') === 'PHONE-1').flush(ready);
+    expect(service.isDeviceReady()).toBeTrue();
+  });
+
+  it('ignores a late Android report after switching to iOS', () => {
+    service.fetchReadiness().subscribe();
+    const androidRequest = http.expectOne('/api/system/readiness');
+    service.setDevicePlatform('ios');
+    const iosRequest = http.expectOne(req => req.params.get('device_platform') === 'ios');
+    iosRequest.flush({ ...report(1), device_platform: 'ios' });
+    androidRequest.flush(report(2));
+    expect(service.readinessReport()?.device_platform).toBe('ios');
+  });
+
+  it('retains the explicitly selected iPhone when it disappears from discovery', () => {
+    service.setDevicePlatform('ios');
+    http.expectOne(req => req.params.get('device_platform') === 'ios').flush({
+      ...report(1), device_platform: 'ios'
+    });
+    service.selectIosDevice('PHONE-1');
+    http.expectOne(req => req.params.get('device_serial') === 'PHONE-1').flush({
+      ...report(2), device_platform: 'ios', overall_ready: false, active_device: null,
+      probes: [{ id: 'ios_device_driver', category: 'device', title: 'iOS', status: 'fail',
+        is_blocker: true, summary: 'Requested device missing', description: '',
+        metadata: { devices: [] }, actions: [] }]
+    });
+
+    expect(service.activeDevice()).toBeNull();
+    expect(service.isDeviceReady()).toBeFalse();
+    expect(service.taskDevice()).toEqual({ device_platform: 'ios', device_serial: 'PHONE-1' });
+  });
+
+  it('keeps the iOS device gate closed when its driver fails', () => {
+    service.setDevicePlatform('ios');
+    http.expectOne(req => req.params.get('device_platform') === 'ios').flush({
+      ...report(1), device_platform: 'ios', overall_ready: false,
+      probes: [{ id: 'ios_device_driver', category: 'device', title: 'iOS', status: 'fail',
+        is_blocker: true, summary: 'Toolchain missing', description: 'Xcode unavailable', metadata: {}, actions: [] }]
+    });
+    expect(service.isDeviceReady()).toBeFalse();
+  });
+
   it('loads the active ADB server endpoint', () => {
     service.fetchAdbServerStatus().subscribe();
 
