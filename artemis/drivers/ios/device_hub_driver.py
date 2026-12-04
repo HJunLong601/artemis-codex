@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 import hashlib
 import json
 import os
@@ -138,22 +139,90 @@ class IosDeviceHubDriver(BaseDeviceDriver):
     async def _command(
         self, *args: str, timeout: float = 30.0, environment: dict[str, str] | None = None
     ) -> str:
+        """执行有截止时间的桥接命令；args 为原样参数，timeout 单位秒，environment 可覆盖子进程环境。
+
+        成功返回标准输出；失败转成 DeviceHubError。超时或协程取消时先发
+        SIGTERM，让桥接器释放鼠标，再等待最多三秒后强制回收；回收完成前
+        不向调用者传播取消，保证桌面锁不会先于旧操作释放。
+        """
+        # 子进程只通过管道返回结果，不通过 shell 解析参数。
         process = await asyncio.create_subprocess_exec(
             *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=environment,
         )
+        # 独立读取任务在调用协程被取消时继续排空输出，避免遗留活跃桥接器。
+        communication = asyncio.create_task(process.communicate())
         try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
-        except TimeoutError as exc:
-            process.kill()
-            await process.wait()
+            stdout, stderr = await asyncio.wait_for(asyncio.shield(communication), timeout=timeout)
+        except (TimeoutError, asyncio.CancelledError) as exc:
+
+            async def reap():
+                """通知子进程退出并排空管道；宽限三秒后 kill，始终等待进程真正终止。"""
+                if process.returncode is None:
+                    try:
+                        process.terminate()
+                    except ProcessLookupError:
+                        pass
+                try:
+                    await asyncio.wait_for(asyncio.shield(communication), timeout=3)
+                except TimeoutError:
+                    if process.returncode is None:
+                        try:
+                            process.kill()
+                        except ProcessLookupError:
+                            pass
+                    await communication
+
+            # 连续取消不能中断回收，否则下个设备会和残留进程争用鼠标。
+            cleanup = asyncio.create_task(reap())
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    continue
+            cleanup.result()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise DeviceHubError(f"Command timed out: {Path(args[0]).name}") from exc
         if process.returncode != 0:
+            # 限制错误长度，避免把完整工具输出带入任务状态。
             error = stderr.decode(errors="replace").strip()
             raise DeviceHubError(error[:600] or f"{Path(args[0]).name} failed")
         return stdout.decode(errors="replace").strip()
+
+    @asynccontextmanager
+    async def _desktop_operation(self):
+        """跨设备/进程串行化同一用户桌面的前置、校准和手势，最多等锁 60 秒。
+
+        使用内核 flock，不创建第二套设备任务状态；等待时可取消，异常和
+        取消时关闭文件释放锁。锁文件保持原位，避免删除后产生不同 inode。
+        只保护 Device Hub 操作，无法阻止用户手动切窗；桥接器仍须实时复核。
+        """
+        import fcntl
+
+        # 编译不改变桌面状态，放到互斥区外，避免首次编译占用鼠标操作窗口。
+        await self._ensure_bridge()
+        # 所有手机与所有驱动实例使用同一路径，不能按 device_id 分锁。
+        lock_path = get_temp_dir("device-hub-bridge") / "desktop.lock"
+        with lock_path.open("a+b") as lock:
+            # monotonic 时钟不会被系统校时影响；单位为秒。
+            deadline = asyncio.get_running_loop().time() + 60
+            while True:
+                try:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise DeviceHubError(
+                            "Device Hub desktop is busy; no pointer action was sent"
+                        )
+                    await asyncio.sleep(0.03)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
     async def _ensure_bridge(self) -> Path:
         if self._bridge is not None and self._bridge.exists():
@@ -192,8 +261,9 @@ class IosDeviceHubDriver(BaseDeviceDriver):
         return binary
 
     async def _window(self) -> dict[str, float | int]:
+        """在已持有桌面锁时恢复并获取目标窗口；返回点坐标与编号，失败不继续校准。"""
         bridge = await self._ensure_bridge()
-        raw = await self._command(str(bridge), "window", self._device_name)
+        raw = await self._command(str(bridge), "prepare", self._device_name)
         try:
             result = json.loads(raw)
             if not all(key in result for key in ("x", "y", "width", "height", "windowID")):
@@ -225,6 +295,11 @@ class IosDeviceHubDriver(BaseDeviceDriver):
         return screenshot
 
     async def _calibrate(self) -> tuple[dict[str, float | int], tuple[float, float, float, float]]:
+        """锁内先恢复窗口，再取两张新截图校准；返回窗口点坐标和屏幕在截图内的像素矩形。
+
+        恢复失败、截图失败或匹配不足会抛错，不发送输入。调用方持有桌面锁，
+        手势桥接器还会核对窗口 ID 与位置，拒绝校准后用户切窗产生的旧坐标。
+        """
         window = await self._window()
         phone = await self._phone_screenshot()
         with tempfile.TemporaryDirectory(dir=get_temp_dir("device-hub-captures")) as directory:
@@ -268,9 +343,11 @@ class IosDeviceHubDriver(BaseDeviceDriver):
         )
 
     async def connect(self) -> None:
+        """在 macOS 上串行恢复所选投屏窗口并校准；不点击手机，失败保留原始异常。"""
         if sys.platform != "darwin":
             raise DeviceHubError("Device Hub is available only on macOS")
-        await self._calibrate()
+        async with self._desktop_operation():
+            await self._calibrate()
 
     async def disconnect(self) -> None:
         if self._recording_process is not None:
@@ -293,26 +370,32 @@ class IosDeviceHubDriver(BaseDeviceDriver):
     async def tap(
         self, x: int, y: int, duration_ms: int = 100, times: int = 1, delay_ms: int = 100
     ) -> bool:
-        for index in range(max(1, times)):
-            window, rect = await self._calibrate()
-            host_x, host_y = self._host_point(window, rect, x, y, self._width, self._height)
-            bridge = await self._ensure_bridge()
-            await self._command(
-                str(bridge),
-                "tap",
-                self._device_name,
-                str(host_x),
-                str(host_y),
-                str(max(duration_ms, 0) / 1000),
-                str(window["windowID"]),
-                str(window["x"]),
-                str(window["y"]),
-                str(window["width"]),
-                str(window["height"]),
-            )
-            if index < times - 1:
-                await asyncio.sleep(max(delay_ms, 0) / 1000)
-        return True
+        """点击手机像素坐标 x/y；duration_ms、delay_ms 单位毫秒，times 为连续点击次数。
+
+        同一组点击持有桌面锁；每次都先恢复并重新校准，失败或取消后停止后续点击。
+        成功返回 True。窗口校验/设备错误上抛，锁在所有桥接子进程结束后释放。
+        """
+        async with self._desktop_operation():
+            for index in range(max(1, times)):
+                window, rect = await self._calibrate()
+                host_x, host_y = self._host_point(window, rect, x, y, self._width, self._height)
+                bridge = await self._ensure_bridge()
+                await self._command(
+                    str(bridge),
+                    "tap",
+                    self._device_name,
+                    str(host_x),
+                    str(host_y),
+                    str(max(duration_ms, 0) / 1000),
+                    str(window["windowID"]),
+                    str(window["x"]),
+                    str(window["y"]),
+                    str(window["width"]),
+                    str(window["height"]),
+                )
+                if index < times - 1:
+                    await asyncio.sleep(max(delay_ms, 0) / 1000)
+            return True
 
     async def long_press(self, x: int, y: int, duration_ms: int = 1000) -> bool:
         return await self.tap(x, y, duration_ms=duration_ms)
@@ -320,26 +403,31 @@ class IosDeviceHubDriver(BaseDeviceDriver):
     async def swipe(
         self, start_x: int, start_y: int, end_x: int, end_y: int, duration_ms: int = 800
     ) -> bool:
-        window, rect = await self._calibrate()
-        start = self._host_point(window, rect, start_x, start_y, self._width, self._height)
-        end = self._host_point(window, rect, end_x, end_y, self._width, self._height)
-        bridge = await self._ensure_bridge()
-        await self._command(
-            str(bridge),
-            "drag",
-            self._device_name,
-            str(start[0]),
-            str(start[1]),
-            str(end[0]),
-            str(end[1]),
-            str(max(duration_ms, 0) / 1000),
-            str(window["windowID"]),
-            str(window["x"]),
-            str(window["y"]),
-            str(window["width"]),
-            str(window["height"]),
-        )
-        return True
+        """按手机像素坐标执行拖动，duration_ms 为持续毫秒；恢复、校准和完整手势共用桌面锁。
+
+        成功返回 True；切窗、遮挡、截图校准失败或取消时终止并回收桥接进程后释放锁。
+        """
+        async with self._desktop_operation():
+            window, rect = await self._calibrate()
+            start = self._host_point(window, rect, start_x, start_y, self._width, self._height)
+            end = self._host_point(window, rect, end_x, end_y, self._width, self._height)
+            bridge = await self._ensure_bridge()
+            await self._command(
+                str(bridge),
+                "drag",
+                self._device_name,
+                str(start[0]),
+                str(start[1]),
+                str(end[0]),
+                str(end[1]),
+                str(max(duration_ms, 0) / 1000),
+                str(window["windowID"]),
+                str(window["x"]),
+                str(window["y"]),
+                str(window["width"]),
+                str(window["height"]),
+            )
+            return True
 
     async def swipe_direction(
         self,
