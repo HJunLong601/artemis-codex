@@ -163,7 +163,6 @@ def init_command() -> None:
             "ARTEMIS_DEFAULT_MODEL=gpt-6.1-sol"
             if env_key is None
             else "ARTEMIS_DEFAULT_MODEL=auto",
-            "ARTEMIS_TRACES_DIR=./traces",
             "",
         ]
     )

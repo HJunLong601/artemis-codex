@@ -103,7 +103,7 @@ async def test_default_device_placeholder_resolves_real_serial_from_driver(admis
     ctx.device.device_id = "default-device"
     ctx.device.device_width = 100
     ctx.device.device_height = 200
-    driver.device_id = "real-serial-001"
+    driver.device_id = "fixture-device-id"
 
     scope = await scope_for_state(ctx, state, str(shot))
     assert scope is not None

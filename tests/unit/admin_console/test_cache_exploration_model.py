@@ -74,12 +74,14 @@ async def test_task_owned_client_is_reused_without_hidden_retries_and_closed(mon
 
 
 def test_provider_alias_is_normalized_before_freezing_model_routes(monkeypatch):
+    """使用默认服务档位，验证路由快照将 Codex 客户端别名保存为标准名称。"""
     from artemis.runtime.cache_exploration import model
 
     cfg = SimpleNamespace(
         provider="codex-client",
         model="test-model",
         reasoning_effort=None,
+        service_tier=None,
         temperature=0,
         thinking_budget=None,
         thinking_level=None,

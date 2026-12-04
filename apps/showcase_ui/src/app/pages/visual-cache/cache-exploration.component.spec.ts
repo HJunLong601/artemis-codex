@@ -1,6 +1,7 @@
 import { provideHttpClient, withXhr } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { LANGUAGE_ENVIRONMENT } from '../../core/i18n/i18n.service';
 import { CacheExplorationComponent, ExplorationTask } from './cache-exploration.component';
 
 describe('Safe cache exploration', () => {
@@ -15,12 +16,31 @@ describe('Safe cache exploration', () => {
     blocked_actions: 0, page_counts: {}, token_sources: { learning: 300 }
   });
   beforeEach(() => {
-    TestBed.configureTestingModule({ imports: [CacheExplorationComponent], providers: [provideHttpClient(withXhr()), provideHttpClientTesting()] });
+    TestBed.configureTestingModule({
+      imports: [CacheExplorationComponent],
+      providers: [
+        provideHttpClient(withXhr()), provideHttpClientTesting(),
+        // 这些断言核对中文界面，固定测试语言以免受浏览器偏好影响。
+        { provide: LANGUAGE_ENVIRONMENT, useValue: { languages: ['zh-CN'] } },
+      ],
+    });
     fixture = TestBed.createComponent(CacheExplorationComponent);
     component = fixture.componentInstance; http = TestBed.inject(HttpTestingController);
     http.expectOne(`${base}/tasks`).flush({ items: [] });
   });
   afterEach(() => http.verify());
+
+  /** 从默认收起状态点击展开按钮，返回实际渲染出来的任务详情供断言使用。 */
+  function expandTaskDetails(): HTMLElement {
+    fixture.detectChanges();
+    const host: HTMLElement = fixture.nativeElement;
+    const toggle = host.querySelector<HTMLButtonElement>('button[aria-controls="cache-exploration-content"]')!;
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    toggle.click();
+    fixture.detectChanges();
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    return host.querySelector<HTMLElement>('#cache-exploration-content')!;
+  }
 
   it('does not start until target, finite budgets and screenshot consent are valid', () => {
     component.capabilities.set({enabled: true, routes: {}, limits: {}});
@@ -53,24 +73,29 @@ describe('Safe cache exploration', () => {
   it('has no continue control for terminal tasks and discloses unknown usage', () => {
     const stopped = task('stopped');
     component.tasks.set([stopped]); component.selected.set(stopped.id);
-    fixture.detectChanges();
-    expect(component.resumable(stopped)).toBeFalse();
-    expect(fixture.nativeElement.textContent).not.toContain('继续（保留累计预算）');
+    const details = expandTaskDetails();
+    // 先确认终态已显示，再检查继续按钮，避免空面板也通过断言。
+    expect(details.querySelector('.task-summary strong')?.textContent).toBe('已停止');
+    expect(details.textContent).not.toContain('继续（保留累计预算）');
     const paused = {...task('paused'), unsettled: 1};
     component.tasks.set([paused]); fixture.detectChanges();
-    expect(component.resumable(paused)).toBeFalse();
-    expect(fixture.nativeElement.textContent).toContain('用量暂不可确认');
+    expect(details.textContent).not.toContain('继续（保留累计预算）');
+    expect(details.querySelector('.budgets')?.textContent).toContain('用量暂不可确认');
   });
 
   it('a stop requires confirmation and never resets the cumulative budget', () => {
     const current = task(); component.tasks.set([current]); component.selected.set(current.id);
-    fixture.detectChanges();
-    const stop = Array.from(fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b => b.textContent?.trim() === '停止')!;
+    const details = expandTaskDetails();
+    const stop = Array.from(details.querySelectorAll('button')).find(b => b.textContent?.trim() === '停止')!;
     stop.click(); fixture.detectChanges();
     http.expectNone(`${base}/tasks/task-one/stop`);
-    expect(fixture.nativeElement.textContent).toContain('停止后本任务不能继续');
-    component.control('stop');
+    // 首次点击只显示确认区，只有点击其中的确认按钮才应发送停止请求。
+    const confirmation = details.querySelector<HTMLElement>('[role="group"]')!;
+    expect(confirmation.textContent).toContain('停止后本任务不能继续');
+    const confirmStop = Array.from(confirmation.querySelectorAll('button')).find(b => b.textContent?.trim() === '确认停止')!;
+    confirmStop.click();
     const request = http.expectOne(`${base}/tasks/task-one/stop`);
+    expect(request.request.method).toBe('POST');
     expect(request.request.body).toEqual({});
     request.flush({...current, status: 'stopping'});
     http.expectOne(`${base}/tasks`).flush({items: [{...current, status: 'stopping'}]});
@@ -106,10 +131,12 @@ describe('Safe cache exploration', () => {
 
   it('shows unlimited counters while retaining known cumulative usage', () => {
     const unlimited = {...task(), config: {...task().config, max_steps: null, max_tokens: null}};
-    component.tasks.set([unlimited]); component.selected.set(unlimited.id); fixture.detectChanges();
-    expect(fixture.nativeElement.textContent).toContain('不限制');
-    expect(fixture.nativeElement.textContent).toContain('300');
-    expect(component.task()!.steps).toBe(2);
+    component.tasks.set([unlimited]); component.selected.set(unlimited.id);
+    const details = expandTaskDetails();
+    // 分别核对步数和 Token 的“累计值 / 上限”，避免误匹配到时长中的 300 秒。
+    const counters = Array.from(details.querySelectorAll('.budgets strong'), value => value.textContent?.trim());
+    expect(counters).toContain('2 / 不限制');
+    expect(counters).toContain('300 / 不限制');
   });
 
   for (const width of [240, 320, 390, 780, 1280]) {

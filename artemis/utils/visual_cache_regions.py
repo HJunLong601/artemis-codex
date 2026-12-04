@@ -12,7 +12,7 @@ from typing import cast
 
 from PIL import Image
 
-from artemis.utils.visual_cache_guards import digest
+from artemis.utils.visual_cache_guards import cached_target_blocker, digest
 from artemis.utils.visual_page_fingerprint import node_bounds
 
 REGION_NAMES = {
@@ -159,22 +159,20 @@ def _bottom_row_boxes(tabs, size):
 
 
 def region_blocker(scope, box):
+    """检查像素矩形内的交互区域；遮挡、相交或滚动时返回原因，正常返回空串。"""
     box_tuple = tuple(box)
     width, height = scope.image_size
-    # 记录区域内部首个可见子节点在层级树中的位置，用以区分祖先背景层与前景覆盖遮罩。
-    first_inside = next(
-        (
-            idx
-            for idx, node in enumerate(scope.hierarchy)
-            if isinstance(node, dict)
-            and _visible(node)
-            and (node_box := node_bounds(node))
-            and _contains(box_tuple, node_box)
-        ),
-        None,
-    )
-    for idx, node in enumerate(scope.hierarchy):
-        if not isinstance(node, dict) or not _visible(node):
+    # Helper 以窗口 Z 序从高到低逐棵输出。只凭数组顺序无法证明一个整屏控件是背景。
+    owner = None
+    enclosing_root = None
+    region_owners = set()
+    for node in scope.hierarchy:
+        if not isinstance(node, dict):
+            continue
+        window_id = node.get("window-id", node.get("window_id"))
+        if window_id is not None:
+            owner = str(window_id)
+        if not _visible(node):
             continue
         name = (_class(node) + " " + _identity(node) + " " + str(node.get("role", ""))).lower()
         package = str(node.get("package", ""))
@@ -193,13 +191,15 @@ def region_blocker(scope, box):
             continue
         if package and package != scope.application:
             return "region_occluded"
+        if _contains(box_tuple, frame):
+            region_owners.add(owner)
         if not _contains(box_tuple, frame) and not _contains(frame, box_tuple):
             return "region_overlap"
         if frame != box_tuple and _contains(frame, box_tuple) and _true(node.get("clickable")):
-            # 仅放行在层级中位于区域之前、无文本/描述/资源 ID 且占主视口 >= 75% 宽高的背景根容器。
+            # 只接受带窗口根标识的匿名大容器，其后命中的区域节点必须属于同一个窗口。
             is_background_root = (
-                first_inside is not None
-                and idx < first_inside
+                window_id is not None
+                and enclosing_root is None
                 and width > 0
                 and height > 0
                 and not (
@@ -214,8 +214,11 @@ def region_blocker(scope, box):
             )
             if not is_background_root:
                 return "region_occluded"
+            enclosing_root = owner
         if _contains(frame, box_tuple) and _true(node.get("scrollable")):
             return "region_not_fixed"
+    if enclosing_root is not None and region_owners != {enclosing_root}:
+        return "region_occluded"
     return ""
 
 
@@ -279,7 +282,8 @@ def regions_for_scope(scope):
         if patch.width < 8 or patch.height < 8 or all(a == b for a, b in patch.getextrema()):
             continue
         key = digest(
-            ["region-v2", scope.application, scope.activity, scope.image_size, kind, identity, box]
+            # 旧区域记录无法证明原页面中按钮唯一，跨页匹配时要求使用新守卫重建的记录。
+            ["region-v3", scope.application, scope.activity, scope.image_size, kind, identity, box]
         )
         nodes_guard = digest(contained)
         # 对齐 local_guard 的下采样与 4-bit 量化策略，容忍轻微压缩噪点同时保留选中色/角标变化感知。
@@ -295,8 +299,9 @@ def regions_for_scope(scope):
 
 
 def region_for_location(scope, location):
+    """匹配当前帧包含归一化点击点的固定区域。窗口相交或控件身份重复时放弃跨页复用。"""
     point = location.get("coords")
-    if not isinstance(point, list) or len(point) != 2:
+    if not isinstance(point, list) or len(point) != 2 or cached_target_blocker(scope, location):
         return None
     width, height = scope.image_size
     x, y = point[0] * width / 1000, point[1] * height / 1000

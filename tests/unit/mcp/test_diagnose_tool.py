@@ -1434,7 +1434,10 @@ def test_hung_device_probe_still_times_out(temp_trace_env, monkeypatch):
 
 def test_logs_surface_recent_errors_and_last_failed_task(temp_trace_env, monkeypatch):
     monkeypatch.setattr(diagnose.env_utils, "get_project_root", lambda: temp_trace_env)
-    monkeypatch.setattr("artemis.platform.user_paths.UserDataPaths.logs_dir", property(lambda self: diagnose.Path(temp_trace_env) / "logs"))
+    monkeypatch.setattr(
+        "artemis.platform.user_paths.UserDataPaths.logs_dir",
+        property(lambda self: diagnose.Path(temp_trace_env) / "logs"),
+    )
     scratch = diagnose.Path(temp_trace_env) / "logs" / "mcp"
     scratch.mkdir(parents=True)
     (scratch / "mcp_stderr.log").write_text(

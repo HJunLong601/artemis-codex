@@ -20,6 +20,27 @@ from third_party.mobile_use.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
+def is_window_marker(node: dict[str, Any]) -> bool:
+    """识别窗口根或可见模态标记，供层级裁剪和点击校验保留窗口边界。
+
+    node 可以来自 Helper XML 或 JSON。不可见根仍界定可见后代的窗口归属，
+    其他不可见节点及普通布局容器按原策略裁剪。
+    """
+    if node.get("window-id", node.get("window_id")) is not None:
+        return True
+    if any(node.get(k) in (False, "false") for k in ("visible", "visible-to-user")):
+        return False
+    if node.get("modal") in (True, "true") or node.get("is-modal") in (True, "true"):
+        return True
+    name = " ".join(
+        str(node.get(key, ""))
+        for key in ("class", "className", "role", "window-type", "window_type")
+    ).lower()
+    return any(
+        word in name for word in ("dialog", "popupwindow", "bottomsheet", "keyboard", "inputmethod")
+    )
+
+
 def _parse_bounds(bounds: Any) -> dict[str, int] | None:
     """Normalize bounds from different formats to a standard dictionary.
 
@@ -374,6 +395,7 @@ def _filter_and_prune(
 
     bounds_data = _parse_bounds(node.get("bounds"))
 
+    preserve_window = is_window_marker(node)
     if bounds_data:
         # We no longer check _intersects_screen to return [] immediately,
         # to ensure zero info loss. Out-of-bounds elements will be clipped to a point.
@@ -389,7 +411,11 @@ def _filter_and_prune(
             actual_min_size = max(min_element_size, dynamic_min_size)
 
         # If it's fully clipped, we skip min size check to preserve it
-        if not node.get("is_clipped", False) and not _meets_min_size(bounds_data, actual_min_size):
+        if (
+            not preserve_window
+            and not node.get("is_clipped", False)
+            and not _meets_min_size(bounds_data, actual_min_size)
+        ):
             return []
 
     # Recursively process children
@@ -422,7 +448,8 @@ def _filter_and_prune(
         filtered_node["children"] = filtered_children
 
     # Apply semantic pruning strategies
-    if _is_semantic_empty(filtered_node):
+    # 无文案的真实窗口根仍标识其后控件所属窗口；丢弃会把背景按钮归入前景透明层。
+    if not preserve_window and _is_semantic_empty(filtered_node):
         if semantic_pruning == "safe":
             # Only eliminate if it's a leaf node
             if not filtered_node.get("children"):
@@ -538,7 +565,7 @@ def _clamp_by_fixed_bars(
     (silent discard of thin slivers).
     """
     bounds = _parse_bounds(node.get("bounds"))
-    if not bounds or not fixed_bars:
+    if not bounds or not fixed_bars or is_window_marker(node):
         return True
 
     left, top, right, bottom = (

@@ -8,6 +8,8 @@
 apps/showcase_ui/.angular
 apps/showcase_ui/dist
 apps/showcase_ui/node_modules
+# 镜像只接收本次 Node 阶段生成的页面，仓库里的历史资源不进入构建上下文。
+artemis/resources/showcase_ui
 build
 dist
 traces

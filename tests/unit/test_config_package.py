@@ -48,14 +48,12 @@ from artemis.config import (
 
 
 def test_paths_and_directories():
-    """Verify central path resolution."""
+    """配置与任务共用用户目录；首次启动时默认配置可直接从发行模板读取。"""
     assert ROOT_DIR.exists()
     assert (ROOT_DIR / "artemis").exists()
-    assert CONFIG_DIR.exists()
-    assert (CONFIG_DIR / "artemis.jsonc").exists()
-
     app_dir = get_app_dir()
-    assert isinstance(app_dir, Path)
+    assert app_dir.is_dir() and CONFIG_DIR == app_dir
+    assert get_config_path("artemis.jsonc").is_file()
 
     traces_path = get_default_traces_path()
     assert isinstance(traces_path, Path)

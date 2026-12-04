@@ -338,10 +338,23 @@ class AccessibilityClient:
 
     @staticmethod
     def _elements_from_dump(dump: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+        """优先解析完整 XML。仅有扁平 JSON 时对照设备窗口数，为缺根的实际节点标记观测不完整。"""
         xml = dump.get("xml") or ""
         if isinstance(xml, str) and xml.strip():
             return xml, parse_hierarchy_xml_to_elements(xml)
-        return "", normalize_helper_elements(dump.get("elements"))
+        elements = normalize_helper_elements(dump.get("elements"))
+        # 旧 Helper 会省略无文案、不可交互的根；保留现有元素用于定位，禁止缓存借此推断前后层。
+        roots = {str(node["window_id"]) for node in elements if node.get("window_id") is not None}
+        expected = dump.get("window_count")
+        if (
+            type(expected) is not int
+            or expected < 1
+            or len(roots) != expected
+            or dump.get("truncated")
+        ):
+            for node in elements:
+                node["window-roots-complete"] = False
+        return "", elements
 
     def get_screen_data(self) -> UIAutomatorScreenData:
         snapshot = self._snapshot()

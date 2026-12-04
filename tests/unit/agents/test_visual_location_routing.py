@@ -35,7 +35,7 @@ def environment(tmp_path, monkeypatch):
         data_engine=None,
     )
     driver = SimpleNamespace(
-        get_current_app=AsyncMock(return_value=("com.android.settings", ".MainSettings"))
+        get_current_app=AsyncMock(return_value=("org.example.settings", ".MainSettings"))
     )
     monkeypatch.setattr("artemis.drivers.factory.get_driver", lambda _: driver)
     monkeypatch.setattr(Explorer, "_resolve_image_record", lambda *_: (None, None))
@@ -232,16 +232,11 @@ async def test_jsonc_disable_cannot_be_reenabled_by_legacy_environment_switch(
 
 @pytest.mark.asyncio
 async def test_status_clock_hit_but_popup_and_target_move_miss(environment):
+    """用公开的状态栏控件类型验证时间变化可复用，弹窗出现或移动则需要重新定位。"""
     ctx, state, _, inference = environment
-    state.latest_ui_hierarchy.extend(
-        [
-            {"resource-id": "com.android.systemui:id/status_bar", "bounds": "[0,0][100,10]"},
-            {
-                "resource-id": "com.android.systemui:id/clock",
-                "text": "10:00",
-                "bounds": "[5,1][30,8]",
-            },
-        ]
+    ctx.device.mobile_platform = "ios"
+    state.latest_ui_hierarchy.append(
+        {"class": "XCUIElementTypeStatusBar", "text": "10:00", "bounds": "[0,0][100,10]"}
     )
     await run(ctx, state)
     image = Image.new("RGB", (100, 200), "white")
@@ -277,7 +272,7 @@ async def test_native_bounds_probe_failure_keeps_strict_guard(environment):
 async def test_unknown_or_changed_activity_never_reuses_android_location(environment, activity):
     ctx, state, driver, inference = environment
     await run(ctx, state)
-    driver.get_current_app.return_value = ("com.android.settings", activity)
+    driver.get_current_app.return_value = ("org.example.settings", activity)
     result = await run(ctx, state)
     assert result.get("location_cache_hits", 0) == 0
     assert inference.await_count == 2
@@ -353,3 +348,60 @@ async def test_flash_on_demand_write_infers_bounds_and_hits_after_remote_ui_chan
     assert second["location_cache_hits"] == 1
     assert second["candidates"][0]["coords"] == [300, 700]
     assert inference.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["flash", "pro"])
+async def test_row_menu_follows_named_item_after_reordering(environment, monkeypatch, version):
+    """两行使用相同菜单按钮。交换行名后两种定位入口都应重新推理，再次读同一帧则可命中。"""
+    ctx, state, _, flash_model = environment
+    query = "menu for Alpha"
+    # 两个按钮的像素、文案和资源 ID 都相同，行名称位于按钮的局部裁剪以外。
+    image = Image.new("RGB", (100, 200), "white")
+    tree = []
+    for y, name in ((60, "Alpha"), (120, "Beta")):
+        ImageDraw.Draw(image).text((2, y), name, fill="black")
+        ImageDraw.Draw(image).rectangle((80, y, 99, y + 20), fill="blue")
+        tree.extend(
+            [
+                {"text": name, "bounds": f"[2,{y}][45,{y + 20}]"},
+                {
+                    "content-desc": "More",
+                    "resource-id": "org.example.fixture:id/menu",
+                    "clickable": True,
+                    "bounds": f"[80,{y}][100,{y + 20}]",
+                },
+            ]
+        )
+    image.save(state.latest_screenshot)
+    state.latest_ui_hierarchy = tree
+    if version == "flash":
+        flash_model.side_effect = [
+            [{"label": query, "point": [350, 900]}],
+            [{"label": query, "point": [650, 900]}],
+        ]
+        model = flash_model
+    else:
+        model = AsyncMock(
+            side_effect=[
+                json.dumps({"candidates": [{"description": query, "coords": [900, y]}]})
+                for y in (350, 650)
+            ]
+        )
+        monkeypatch.setattr(Explorer, "_run_loop", model)
+        monkeypatch.setattr(Explorer, "_load_ocr_screen", AsyncMock(return_value=tree))
+    assert (await run(ctx, state, query=query, version=version))["candidates"][0]["coords"] == [
+        900,
+        350,
+    ]
+    tree[0]["text"], tree[2]["text"] = tree[2]["text"], tree[0]["text"]
+    for row, y in ((tree[0], 60), (tree[2], 120)):
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((0, y, 50, y + 20), fill="white")
+        draw.text((2, y), row["text"], fill="black")
+    image.save(state.latest_screenshot)
+    second = await run(ctx, state, query=query, version=version)
+    assert second.get("location_cache_hits", 0) == 0
+    assert second["candidates"][0]["coords"] == [900, 650]
+    assert (await run(ctx, state, query=query, version=version))["location_cache_hits"] == 1
+    assert model.await_count == 2

@@ -12,9 +12,9 @@ class UserDataPaths:
 
     @property
     def data_dir(self) -> Path:
-        """返回并创建唯一持久数据根目录，不再按操作系统或旧目录是否存在切换。"""
+        """返回唯一持久数据根目录；首次创建时仅当前用户可访问其中的凭据和历史。"""
         path = self._home / ".artemis"
-        path.mkdir(parents=True, exist_ok=True)
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
         return path
 
     @property

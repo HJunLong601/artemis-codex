@@ -23,7 +23,12 @@ from types import SimpleNamespace
 
 from PIL import Image, ImageOps
 
-from artemis.utils.visual_cache_guards import has_local_target, local_guard, structure_key
+from artemis.utils.visual_cache_guards import (
+    cached_target_blocker,
+    has_local_target,
+    local_guard,
+    structure_key,
+)
 from artemis.utils.visual_cache_storage import CacheStorage
 from artemis.utils.visual_cache_candidates import rank_candidates
 from artemis.utils.visual_cache_regions import region_for_location, region_miss_reason
@@ -225,7 +230,7 @@ async def scope_for_state(ctx, state, screenshot_path) -> LocationScope | None:
 
             driver = get_driver(ctx)
             device_id = _resolve_device_id(ctx, device, driver)
-        except Exception:
+        except (AttributeError, ImportError, OSError, RuntimeError, ValueError):
             device_id = None
     if device_id is None:
         return await bypass("device_unknown")
@@ -696,6 +701,11 @@ class VisualLocationCache(CacheStorage):
             return None, "invalid_location", row
         if not target_outside_ignored_regions(value, scope.image_size, scope.ignored_regions):
             return None, "ignored_region", row
+        # 历史记录在完全相同的页面仍可用；无边界模态标记或覆盖该点的多窗口须重新定位。
+        if reason not in ("local_hit", "region_hit") and (
+            blocker := cached_target_blocker(scope, value, exact_page=True)
+        ):
+            return None, blocker, row
         return (row, value), reason if reason in ("local_hit", "region_hit") else "exact_hit", row
 
     def get_many(self, scope, queries, namespace, *, include_page=True, ctx=None, frame=None):

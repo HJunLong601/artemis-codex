@@ -13,7 +13,7 @@ from artemis.utils.visual_cache_guards import infer_live_bounds, structure_key
 from artemis.utils.visual_location_cache import VisualLocationCache, screen_scope
 
 
-APP = "com.android.settings"
+APP = "org.example.settings"
 TARGET = {"coords": [400, 500], "bounds": [200, 400, 600, 600], "description": "sun icon"}
 
 
@@ -226,6 +226,11 @@ def test_structure_key_ignores_zero_area_nodes_but_rejects_empty_or_non_dict_tre
     tree_with_zero_node = deepcopy(original.hierarchy) + [
         {"text": "Hidden spacer", "bounds": [0, 0, 0, 0]},
         {"text": "Remote label", "bounds": None},
+        {
+            "class": "android.widget.Button",
+            "resource-id": "org.example.fixture:id/OpenDialogButton",
+            "bounds": None,
+        },
     ]
     tree_with_zero_node[1].update(text="Updated elsewhere", accessibilityText="Updated elsewhere")
     current = frame(tree=tree_with_zero_node)
@@ -235,6 +240,40 @@ def test_structure_key_ignores_zero_area_nodes_but_rejects_empty_or_non_dict_tre
 
     assert structure_key(APP, ".MainSettings", (100, 200), [{"bounds": [0, 0, 0, 0]}]) == ""
     assert structure_key(APP, ".MainSettings", (100, 200), ["not-a-dict"]) == ""
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        {"class": "android.app.Dialog", "bounds": [0, 0, 0, 0]},
+        {"modal": True},
+        {"role": "keyboard"},
+    ],
+)
+def test_visible_unbounded_modal_blocks_current_and_persisted_exact_hits(tmp_path, marker):
+    """无有效边界的模态节点也会拦截触摸。验证同结构复用、以及重开数据库后的整页命中。"""
+    cache = VisualLocationCache(tmp_path / "cache.sqlite3")
+    original = frame()
+    blocked = frame(tree=[*original.hierarchy, marker])
+    cache.put(original, "sun", "flash", TARGET)
+    assert cache.get(blocked, "sun", "flash") is None
+    cache.put(blocked, "sun", "flash", TARGET)
+    assert VisualLocationCache(cache.path).get(blocked, "sun", "flash") is None
+
+
+def test_single_visible_menu_in_scrollable_list_needs_its_own_page(tmp_path):
+    """滚动后仍可能只看见一个同款菜单。行名变化时重新定位，原始页面仍可精确命中。"""
+    tree = [
+        {"class": "ListView", "scrollable": True, "bounds": [0, 0, 100, 200]},
+        *frame().hierarchy,
+    ]
+    original = frame(tree=tree)
+    cache = VisualLocationCache(tmp_path / "cache.sqlite3")
+    cache.put(original, "menu for first item", "flash", TARGET)
+    assert cache.get(original, "menu for first item", "flash") == TARGET
+    changed = deepcopy(tree)
+    changed[-1]["text"] = "Different item"
+    assert cache.get(frame(tree=changed), "menu for first item", "flash") is None
 
 
 def test_infer_live_bounds_selects_unique_or_nested_target_and_rejects_ambiguity():

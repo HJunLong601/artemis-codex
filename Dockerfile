@@ -27,13 +27,16 @@ FROM python:3.12-slim AS wheel-builder
 
 WORKDIR /build
 COPY artemis/ ./artemis/
-COPY apps/ ./apps/
+# Python 阶段只需要后台模块，前端源码在上一个阶段编译。
+COPY apps/__init__.py ./apps/
+COPY apps/admin_console/ ./apps/admin_console/
 COPY mcp_server/ ./mcp_server/
 COPY third_party/ ./third_party/
 COPY packages/artemis-client/ ./packages/artemis-client/
 COPY config/ ./config/
 COPY pyproject.toml setup.py README.md LICENSE ./
-COPY --from=frontend-builder /build/apps/showcase_ui/dist/ ./apps/showcase_ui/dist/
+# 与 sdist 使用同一资源入口；缺少当前构建产物时，镜像构建会失败。
+COPY --from=frontend-builder /build/apps/showcase_ui/dist/frontend/browser/ ./artemis/resources/showcase_ui/
 
 # Build wheels for the runtime image.
 RUN python -m pip wheel --no-cache-dir --no-deps --wheel-dir /wheels ./packages/artemis-client \

@@ -282,6 +282,7 @@ def test_screen_data_falls_back_to_normalized_json_without_xml(client):
             "focused": "false",
             "visible-to-user": "true",
             "parsed_bounds": {"left": 1, "top": 2, "right": 3, "bottom": 4},
+            "window-roots-complete": False,
         }
     ]
 

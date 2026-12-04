@@ -6,6 +6,7 @@ import math
 
 from PIL import Image
 
+from artemis.utils.ui_filter import is_window_marker
 from artemis.utils.visual_page_fingerprint import node_bounds, target_outside_ignored_regions
 
 
@@ -13,6 +14,63 @@ def digest(value):
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()
+
+
+def cached_target_blocker(scope, location, *, exact_page=False):
+    """检查当前帧能否证明缓存坐标可用。返回拒绝原因，无冲突返回空串。
+
+    location 的 coords 是 0..1000 归一化坐标。exact_page 表示像素与全树都已吻合，
+    允许用行顺序区分重复按钮。任何页面都不能跳过窗口遮挡检查。
+    """
+    width, height = scope.image_size
+    x, y = location["coords"]
+    x, y = x * width / 1000, y * height / 1000
+    window_ids = set()
+    window_id = None
+    controls = []
+    for node in scope.hierarchy:
+        if not isinstance(node, dict):
+            continue
+        if node.get("window-roots-complete") is False:
+            return "structure_unavailable"
+        window_id = node.get("window-id", node.get("window_id", window_id))
+        if any(node.get(key) in (False, "false") for key in ("visible", "visible-to-user")):
+            continue
+        frame = node_bounds(node)
+        if not frame:
+            # 可见模态节点即使没有可用坐标，仍可能在本窗口内全局拦截触摸。
+            if is_window_marker(node):
+                return "region_occluded"
+            continue
+        inside = frame[0] <= x < frame[2] and frame[1] <= y < frame[3]
+        if inside and window_id is not None:
+            window_ids.add(str(window_id))
+            if len(window_ids) > 1:
+                return "region_occluded"
+        if inside and not exact_page and node.get("scrollable") in (True, "true"):
+            # 列表可能只露出一个复用的行按钮，此时也无法仅凭固定像素确认所属条目。
+            return "ambiguous"
+        if exact_page or not (
+            node.get("clickable") in (True, "true") or node.get("role") in ("button", "tab")
+        ):
+            continue
+        identity = (
+            str(node.get("resource-id") or node.get("resourceId") or node.get("resource_id") or ""),
+            str(node.get("class") or node.get("className") or node.get("role") or ""),
+            str(
+                node.get("text")
+                or node.get("content-desc")
+                or node.get("content_desc")
+                or node.get("accessibilityText")
+                or ""
+            ),
+        )
+        controls.append((identity, inside))
+    # 同一身份在旧坐标和页面别处同时存在时，仅靠按钮周边像素无法区分它属于哪一行。
+    under_point = {identity for identity, inside in controls if inside}
+    if any(identity in under_point for identity, inside in controls if not inside):
+        return "ambiguous"
+    return ""
 
 
 def structure_key(application, activity, size, hierarchy):
@@ -33,6 +91,7 @@ def structure_key(application, activity, size, hierarchy):
 
 
 def local_guard(scope, location):
+    """用当前帧、归一化边界及点击点生成跨页复用签名；目标不唯一或有窗口遮挡时返回空串。"""
     image = scope.image
     bounds = location.get("bounds")
     if (
@@ -46,7 +105,7 @@ def local_guard(scope, location):
         return ""
     left, top, right, bottom = bounds
     x, y = location["coords"]
-    if not (left < x < right and top < y < bottom):
+    if not (left < x < right and top < y < bottom) or cached_target_blocker(scope, location):
         return ""
     width, height = image.size
     pad = max(8, int(min(width, height) * 0.025))
@@ -80,7 +139,8 @@ def local_guard(scope, location):
     signature = crop.resize((width, height), Image.Resampling.BOX).point(lambda p: p // 16)
     return digest(
         [
-            "local-v3",
+            # 旧记录没有验证原页面中按钮的唯一性，只可继续用于整页精确命中。
+            "local-v4",
             scope.application,
             scope.activity,
             image.size,

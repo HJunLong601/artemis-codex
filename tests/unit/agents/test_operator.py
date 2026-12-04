@@ -493,15 +493,20 @@ async def test_operator_dynamic_prompt():
 
 
 @pytest.mark.asyncio
-async def test_operator_history_compression():
+async def test_operator_history_compression(tmp_path):
+    """在临时任务目录读取真实计划，验证旧子目标被折叠、当前步骤的细节仍进入模型请求。"""
     from artemis.agents.operator.operator import OperatorNode
     from artemis.context import ArtemisContext
+    from artemis.utils.notes import get_note_file_path
     from unittest.mock import AsyncMock, MagicMock, patch
-    import json
     import hashlib
 
     mock_ctx = MagicMock(spec=ArtemisContext)
     mock_ctx.data_engine = MagicMock()
+    mock_ctx.data_engine.base_dir = tmp_path
+    task_plan = get_note_file_path(tmp_path, "task_plan")
+    task_plan.parent.mkdir()
+    task_plan.write_text("- [x] subgoal_old\n- [/] subgoal_current", encoding="utf-8")
 
     subgoal_old_hash = hashlib.md5(b"subgoal_old").hexdigest()
     subgoal_current_hash = hashlib.md5(b"subgoal_current").hexdigest()
@@ -576,56 +581,23 @@ async def test_operator_history_compression():
     mock_response = MagicMock()
     mock_response.tool_calls = []
 
-    # Smarter file reading mock
-    def mock_read_text(path_self, encoding=None):
-        path_str = str(path_self)
-        if "operator.json" in path_str:
-            return json.dumps(
-                {
-                    "main_template": (
-                        "Goals: {{ initial_goal }}\nPlan:\n{{ plan_and_history"
-                        " }}\n# CURRENT OBSERVATION"
-                    ),
-                }
-            )
-        elif "task_plan.md" in path_str:
-            return """- [x] subgoal_old
-- [/] subgoal_current"""
-        return ""
-
-    async def mock_ainvoke(*args, **kwargs):
-        messages = args[0]
-        full_text = "".join([str(m.content) for m in messages])
-
-        # Check that old subgoal line is present
-        assert "- [x] subgoal_old" in full_text
-        # Check that step 1 (old) is NOT present (folded)
-        assert "Step 1 summary" not in full_text
-
-        # Check that current subgoal line is present
-        assert "- [/] subgoal_current" in full_text
-        # Check that current subgoal steps are present as summaries
-        assert "Step 2 summary" in full_text
-        assert "Step 6 summary" not in full_text
-        assert "Step 6" in full_text
-        # Check that last step has full details
-        assert "Step 7" in full_text
-        return mock_response
-
-    mock_llm.ainvoke.side_effect = mock_ainvoke
+    mock_llm.ainvoke = AsyncMock(return_value=mock_response)
     mock_llm.bind_tools.return_value = mock_llm
 
-    with (
-        patch("artemis.agents.operator.operator.get_llm", return_value=mock_llm),
-        patch(
-            "artemis.agents.operator.operator.OperatorNode._get_active_subgoal_hash",
-            return_value=subgoal_current_hash,
-        ),
-        patch("pathlib.Path.exists", return_value=True),
-        patch("pathlib.Path.read_text", mock_read_text),
-    ):
+    with patch("artemis.agents.operator.operator.get_llm", return_value=mock_llm):
         node = OperatorNode(mock_ctx, last_n_detailed=5, transcript_config=LEGACY_TRANSCRIPT)
-        node_update = await node(mock_state)
+        await node(mock_state)
+    mock_llm.ainvoke.assert_awaited_once()
+    messages = mock_llm.ainvoke.await_args.args[0]
+    full_text = "".join(str(message.content) for message in messages)
+    # 核对实际发送给模型的文本，避免 Operator 的错误处理吞掉断言失败。
+    assert "- [x] subgoal_old" in full_text
+    assert "Step 1 summary" not in full_text
+    assert "- [/] subgoal_current" in full_text
+    assert "Step 2 summary" in full_text
+    assert "Step 6 summary" not in full_text
+    assert "Step 6" in full_text
+    assert "Step 7" in full_text
 
 
 @pytest.mark.asyncio

@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 import sysconfig
 import time
 import tempfile
@@ -21,8 +22,28 @@ from uuid import uuid4
 
 # 每个进程、用户目录与源码目录组合只检查一次，避免每次缓存查询都扫描历史目录。
 _CHECKED: set[tuple[Path, Path | None]] = set()
+# 全部调用都在初始化锁内；同一危险旧链接每进程只提醒一次，包括显式 retry。
+_WARNED_ROOT_LINKS: set[Path] = set()
 # 同进程线程必须等待初始化结束；跨进程由迁移数据库的独占事务串行。
 _INITIALIZING = threading.RLock()
+# 任务、缓存及探索库历来使用的后缀；自定义文件名按标准目标后缀识别。
+_DATABASE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
+
+
+def _has_session_table(path: Path) -> bool:
+    """用旧任务库的主键确认相对 traces 目录归属；无库、外部链接或无法核实时保留原地。"""
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        uri = path.resolve().as_uri() + "?mode=ro"
+        if not Path(str(path) + "-wal").exists():
+            # 没有待合并的 WAL，仅检查主文件头和表结构；不在未知工程产生 WAL/SHM。
+            uri += "&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            columns = {row[1]: row[5] for row in db.execute("PRAGMA table_info(sessions)")}
+            return bool(columns.get("session_id") and "initial_goal" in columns)
+    except sqlite3.Error:
+        return False
 
 
 def legacy_sources(home: Path, checkout: Path | None = None) -> list[Path]:
@@ -51,9 +72,13 @@ def legacy_sources(home: Path, checkout: Path | None = None) -> list[Path]:
         "ARTEMIS_ARTEMIS_JSONC",
         "DATA_ENGINE_DB_PATH",
     ):
-        if os.getenv(name):
-            # 显式旧配置比系统默认目录优先；唯一用户目录中已有的配置仍保持优先。
-            candidates.insert(0, Path(os.environ[name]).expanduser())
+        if value := os.getenv(name):
+            # 旧 init 默认写 ./traces，调用者切换工程后，同名目录可能属于其他应用。
+            path = Path(value).expanduser()
+            if name == "ARTEMIS_TRACES_DIR" and not path.is_absolute():
+                if not _has_session_table(path / "data_engine.db"):
+                    continue
+            candidates.insert(0, path)
     if os.getenv("ARTEMIS_CONFIG_DIR"):
         candidates[:0] = [
             Path(os.environ["ARTEMIS_CONFIG_DIR"]).expanduser() / name
@@ -89,7 +114,17 @@ def _has_live_writer(roots: list[Path]) -> bool:
                 pids.add(int(json.loads(info.read_text())["pid"]))
             except (OSError, ValueError, KeyError, TypeError):
                 pass
-        path = root / "traces/data_engine.db"
+    # 来源可以是用户根、单独的 traces 目录或自定义文件名的任务库。
+    databases = {
+        path
+        for source in roots
+        for path in (
+            (source,)
+            if source.is_file()
+            else (source / "data_engine.db", source / "traces/data_engine.db")
+        )
+    }
+    for path in databases:
         if path.is_file():
             try:
                 with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
@@ -101,7 +136,12 @@ def _has_live_writer(roots: list[Path]) -> bool:
                                 "SELECT pid FROM sessions WHERE end_time IS NULL AND pid IS NOT NULL"
                             )
                         )
-            except sqlite3.Error:
+            except sqlite3.Error as error:
+                if getattr(error, "sqlite_errorcode", 0) in (
+                    sqlite3.SQLITE_BUSY,
+                    sqlite3.SQLITE_LOCKED,
+                ):
+                    return True
                 # 无法读取的库由正式迁移报告损坏，不猜测它正在被使用。
                 pass
     for pid in pids:
@@ -140,6 +180,49 @@ def ensure_user_data(root: Path, checkout: Path | None = None, *, retry: bool = 
         if key in _CHECKED and not retry:
             return
         _CHECKED.add(key)
+        if os.name == "posix" and root == Path.home() / ".artemis":
+            # 旧版常按 umask 建成 0755。只收紧当前用户自己的真实根目录，保留更严格的原权限。
+            try:
+                info = root.lstat()
+                if (
+                    stat.S_ISDIR(info.st_mode)
+                    and info.st_uid == os.getuid()
+                    and info.st_mode & 0o077
+                ):
+                    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    try:
+                        opened = os.fstat(fd)
+                        if os.path.samestat(info, opened):
+                            os.fchmod(fd, stat.S_IMODE(opened.st_mode) & ~0o077)
+                    finally:
+                        os.close(fd)
+            except FileNotFoundError:
+                pass  # 未创建的目录由迁移或平台路径入口以 0700 建立。
+            except OSError as error:
+                logging.getLogger(__name__).warning(
+                    "Cannot protect ARTEMIS user directory: %s", error
+                )
+                return
+        # 旧版可能把宿主目录或项目 traces 错链到整个用户根。后来写入的文件无法按来源拆分。
+        old_paths = [Path.home() / ".gemini/jetski"]
+        if checkout:
+            old_paths.append(checkout / "traces")
+        if traces := os.getenv("ARTEMIS_TRACES_DIR"):
+            old_paths.append(Path(traces).expanduser().absolute())
+        incorrect_links = {
+            old
+            for old in old_paths
+            if old not in _WARNED_ROOT_LINKS
+            and old.is_symlink()
+            and old.resolve() == root.resolve()
+        }
+        if incorrect_links:
+            logging.getLogger(__name__).warning(
+                "Legacy paths link to the entire ARTEMIS user directory (%s); compare the "
+                "migration backup with current files before restoring them manually.",
+                ", ".join(str(old) for old in sorted(incorrect_links)),
+            )
+            _WARNED_ROOT_LINKS.update(incorrect_links)
         sources = legacy_sources(Path.home(), checkout)
         pending = [
             path
@@ -173,6 +256,72 @@ def _quote(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+def _prepare_private_database(path: Path) -> None:
+    """在 SQLite 写入首个字节前创建仅当前用户可读写的文件；已有库只收紧权限。"""
+    try:
+        path.touch(mode=0o600, exist_ok=False)
+    except FileExistsError:
+        mode = path.stat().st_mode & 0o777
+        if mode & 0o077:
+            path.chmod(mode & 0o600)
+
+
+def _finish_standalone_wal(path: Path) -> None:
+    """归档独立库文件前合并 WAL；仍有连接持有副文件时延后，避免旧入口恢复过时的事务。"""
+    wal, shm = Path(str(path) + "-wal"), Path(str(path) + "-shm")
+    if not wal.exists() and not shm.exists():
+        return
+    # 只打开已存在的旧库。SQLite 自己负责截断 WAL 并在最后一个连接关闭时清理副文件。
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, timeout=0)) as db:
+        busy = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+    if busy or wal.exists() or shm.exists():
+        raise BlockingIOError("ARTEMIS database is still in use")
+
+
+def _shared_client_entries(source: Path, root: Path) -> list[tuple[Path, Path]]:
+    """从共享客户端目录选出 ARTEMIS 的配置和任务资料；保留客户端目录及其余文件。"""
+    names = [
+        "artemis.jsonc",
+        ".artemis_env",
+        "app-projects.json",
+        "cache-exploration.sqlite3",
+        ".cache/visual_locations.sqlite3",
+    ]
+    # 通用 .env 也可能属于宿主，只识别 ARTEMIS 初始化程序生成的文件头。
+    env = source / ".env"
+    if env.is_file() and not env.is_symlink():
+        with env.open("rb") as handle:
+            if b"ARTEMIS Environment Configuration (Generated by 'artemis init')" in handle.read(
+                1024
+            ):
+                names.append(".env")
+    # traces 也可被宿主使用。只迁移任务库及库内登记的会话目录与旧截图。
+    traces = source / "traces"
+    database = traces / "data_engine.db"
+    if not traces.is_symlink() and _has_session_table(database):
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            for (session,) in db.execute("SELECT session_id FROM sessions"):
+                if (
+                    isinstance(session, str)
+                    and session not in ("", ".", "..")
+                    and Path(session).name == session
+                ):
+                    names.append(f"traces/{session}")
+            if any(row[1] == "image_name" for row in db.execute("PRAGMA table_info(images)")):
+                for (image,) in db.execute("SELECT image_name FROM images"):
+                    if isinstance(image, str) and Path(image).name == image and image:
+                        names.append(f"traces/images/{image}.jpg")
+        # 最后重定向库，前面的文件即使迁移中断也能根据原库继续查找。
+        names.append("traces/data_engine.db")
+    return [
+        (source / name, root / name)
+        for name in names
+        if (source / name).exists()
+        and not (source / name).is_symlink()
+        and (source / name).resolve().is_relative_to(source.resolve())
+    ]
+
+
 def _merge_database(source: Path, target: Path) -> None:
     """按主键合并数据库并事务提交；source 只读，target 可新增列和表。
 
@@ -180,6 +329,7 @@ def _merge_database(source: Path, target: Path) -> None:
     SQLite 备份 API 处理 WAL 中尚未合入主文件的数据，失败时回滚本库。
     """
     target.parent.mkdir(parents=True, exist_ok=True)
+    _prepare_private_database(target)
     with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as old:
         with closing(sqlite3.connect(target)) as new:
             if not new.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
@@ -334,16 +484,13 @@ def _merge_metric(db: sqlite3.Connection, incoming: dict, current: dict | None) 
 def _merge_file(source: Path, target: Path, backup: Path) -> None:
     """合并单个运行文件；备份被改写目标，冲突原文随旧目录归档保留。"""
     target.parent.mkdir(parents=True, exist_ok=True)
-    is_db = source.suffix in (".db", ".sqlite", ".sqlite3") or target.suffix in (
-        ".db",
-        ".sqlite",
-        ".sqlite3",
-    )
+    is_db = source.suffix in _DATABASE_SUFFIXES or target.suffix in _DATABASE_SUFFIXES
     if target.exists() and target.is_file():
         saved = backup / hashlib.sha256(str(target).encode()).hexdigest() / target.name
         if not saved.exists():
             saved.parent.mkdir(parents=True, exist_ok=True)
             if is_db:
+                _prepare_private_database(saved)
                 with (
                     closing(sqlite3.connect(target)) as db,
                     closing(sqlite3.connect(saved)) as copy,
@@ -406,14 +553,14 @@ def _merge_file(source: Path, target: Path, backup: Path) -> None:
 
 
 def migrate_user_data(sources: list[Path], root: Path) -> dict:
-    """合并 sources 中的旧运行数据到 root；调用方必须先停止写入进程。
+    """合并 sources 中的旧运行数据到 root；锁内仍有任务写入时抛出 BlockingIOError。
 
     源码目录只迁移运行产物，不移动源码和版本化模板。成功后旧运行目录
     改为链接，原文件归档在 root/backups 下；失败不删除来源，重复执行跳过
     已指向目标的链接。跨平台无链接权限时保留原目录并抛错，不能假报成功。
     """
     root = root.expanduser().resolve()
-    root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     backup = (
         root / "backups" / ("migration-" + time.strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:8])
     )
@@ -423,8 +570,11 @@ def migrate_user_data(sources: list[Path], root: Path) -> dict:
         lock.execute("CREATE TABLE IF NOT EXISTS lock(id INTEGER PRIMARY KEY)")
         lock.commit()
         lock.execute("BEGIN EXCLUSIVE")
+        # 启动检查与获得锁之间可能已有任务开始；手动迁移也必须经过同一检查。
+        sources = [source.expanduser().absolute() for source in sources]
+        if _has_live_writer([root, *sources]):
+            raise BlockingIOError("ARTEMIS data is in use")
         for source in sources:
-            source = source.expanduser().absolute()
             if not source.exists() or source.resolve() == root or source.is_symlink():
                 continue
             if source.resolve().is_relative_to(root):
@@ -432,7 +582,11 @@ def migrate_user_data(sources: list[Path], root: Path) -> dict:
             if root.is_relative_to(source):
                 raise ValueError("Migration source and destination must not contain each other")
             checkout = (source / "pyproject.toml").is_file() and (source / "artemis").is_dir()
-            if checkout:
+            if source.resolve() == (Path.home() / ".gemini/jetski").resolve() or (
+                not checkout and (source / "mcp_config.json").is_file()
+            ):
+                entries = _shared_client_entries(source, root)
+            elif checkout:
                 entries = [
                     (source / name, root / name)
                     for name in (
@@ -472,7 +626,9 @@ def migrate_user_data(sources: list[Path], root: Path) -> dict:
                     target = root / ".cache/visual_locations.sqlite3"
                 elif source == explicit.get("ARTEMIS_ARTEMIS_JSONC"):
                     target = root / "artemis.jsonc"
-                elif source.suffix in (".db", ".sqlite", ".sqlite3"):
+                elif source == explicit.get("DATA_ENGINE_DB_PATH"):
+                    target = root / "traces/data_engine.db"
+                elif source.suffix in _DATABASE_SUFFIXES:
                     target = root / (
                         ".cache/visual_locations.sqlite3"
                         if "visual" in source.name
@@ -487,7 +643,9 @@ def migrate_user_data(sources: list[Path], root: Path) -> dict:
                 entries = [(source, root / "traces")]
             elif source.name == ".cache" and (source / "visual_locations.sqlite3").is_file():
                 entries = [(source, root / ".cache")]
-            elif str(source) == os.getenv("ARTEMIS_TRACES_DIR"):
+            elif (value := os.getenv("ARTEMIS_TRACES_DIR")) and source == Path(
+                value
+            ).expanduser().absolute():
                 entries = [(source, root / "traces")]
             elif source == Path(tempfile.gettempdir()).resolve() / "artemis":
                 entries = [(source, root / "tmp")]
@@ -497,9 +655,21 @@ def migrate_user_data(sources: list[Path], root: Path) -> dict:
                 ]
             else:
                 entries = [(source, root)]
+            # 整目录归档会一起保留副文件；共享目录拆出的独立库要先确认副文件已由 SQLite 收妥。
+            standalone_databases = {
+                old
+                for old, new in entries
+                if old.is_file()
+                and not old.is_symlink()
+                and (old.suffix in _DATABASE_SUFFIXES or new.suffix in _DATABASE_SUFFIXES)
+            }
+            for old in standalone_databases:
+                _finish_standalone_wal(old)
             for old, new in entries:
                 if not old.exists() or old.is_symlink():
                     continue
+                # 整份归档可包含凭据、截图、旧目录名；保护父目录也保护保留原模式的文件。
+                backup.mkdir(mode=0o700, parents=True, exist_ok=True)
                 files = list(old.rglob("*")) if old.is_dir() else [old]
                 for file in files:
                     if (
@@ -539,17 +709,21 @@ def migrate_user_data(sources: list[Path], root: Path) -> dict:
                 probe = old.with_name(old.name + ".migration-link-" + uuid4().hex[:8])
                 probe.symlink_to(new, target_is_directory=old.is_dir())
                 probe.unlink()
+                # 只读合并也会为 WAL 库重新创建空副文件；切换旧入口前须由 SQLite 再次收尾。
+                if old in standalone_databases:
+                    _finish_standalone_wal(old)
                 shutil.move(str(old), str(archived))
                 try:
                     old.symlink_to(new, target_is_directory=archived.is_dir())
                 except OSError:
                     shutil.move(str(archived), str(old))
                     raise
-            report["sources"].append(str(source))
-        backup.mkdir(parents=True, exist_ok=True)
-        (backup / "report.json").write_text(
-            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+            if entries:
+                report["sources"].append(str(source))
+        if backup.exists():
+            (backup / "report.json").write_text(
+                json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
         lock.commit()
     return report
 

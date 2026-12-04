@@ -9,8 +9,11 @@ from PIL import Image, ImageDraw
 import pytest
 
 from apps.admin_console.routers.visual_cache_details import read_history
+from artemis.clients.accessibility_client import AccessibilityClient
+from artemis.utils.ui_filter import filter_ui_hierarchy
 from artemis.utils.visual_cache_regions import region_blocker, regions_for_scope
 from artemis.utils.visual_location_cache import VisualLocationCache, screen_scope
+from third_party.mobile_use.clients.ui_automator_client import parse_hierarchy_xml_to_elements
 
 APP = "com.example.demo"
 ACTIVITY = ".MainActivity"
@@ -55,6 +58,8 @@ def _build_region_hierarchy(*, list_text: str = "记录 A") -> list[dict]:
     return [
         {
             "class": "android.view.View",
+            "window-id": "1",
+            "window-layer": "0",
             "package": APP,
             "clickable": "true",
             "enabled": "true",
@@ -90,8 +95,8 @@ def _build_region_hierarchy(*, list_text: str = "记录 A") -> list[dict]:
         },
         {
             "class": "android.widget.ImageView",
-            "package": "com.android.systemui",
-            "resource-id": "com.android.systemui:id/back",
+            "package": "org.example.systemnav",
+            "resource-id": "org.example.systemnav:id/back",
             "content-desc": "返回",
             "clickable": "true",
             "enabled": "true",
@@ -100,8 +105,8 @@ def _build_region_hierarchy(*, list_text: str = "记录 A") -> list[dict]:
         },
         {
             "class": "android.widget.ImageView",
-            "package": "com.android.systemui",
-            "resource-id": "com.android.systemui:id/home",
+            "package": "org.example.systemnav",
+            "resource-id": "org.example.systemnav:id/home",
             "content-desc": "主屏幕",
             "clickable": "true",
             "enabled": "true",
@@ -144,6 +149,52 @@ def _read_cache_history(cache: VisualLocationCache) -> dict:
     """
     with sqlite3.connect(cache.path) as db:
         return read_history(db)
+
+
+@pytest.mark.parametrize(
+    "foreground",
+    [
+        '<node class="android.view.View" clickable="true" bounds="[0,0][200,400]" window-id="2" window-layer="5"/>',
+        '<node class="android.app.Dialog" bounds="[0,0][0,0]" window-id="2" window-layer="5"/>',
+    ],
+)
+@pytest.mark.parametrize("root_visible", ["true", "false"])
+def test_android_window_guards_survive_hierarchy_filtering(tmp_path, foreground, root_visible):
+    """经过 Android 实际 XML 解析和默认层级裁剪，遮罩与零面积弹窗仍禁止跨页及整页命中。"""
+    content = (
+        f'<node class="android.widget.FrameLayout" bounds="[0,0][200,400]" window-id="1" window-layer="0" visible-to-user="{root_visible}">'
+        '<node text="Left" clickable="true" bounds="[0,352][100,380]"/>'
+        '<node text="Right" clickable="true" bounds="[100,352][200,380]"/></node>'
+    )
+
+    def observe(top_window):
+        """按前景窗口先于应用窗口的 Helper 顺序创建缓存实际接收的过滤后观测。"""
+        tree = parse_hierarchy_xml_to_elements(f"<hierarchy>{top_window}{content}</hierarchy>")
+        return _make_scope(tree=filter_ui_hierarchy(tree, screen_width=200, screen_height=400))
+
+    cache = VisualLocationCache(tmp_path / "cache.sqlite3")
+    original, blocked = observe(""), observe(foreground)
+    cache.put(original, "left tab", "flash", HOME_TARGET)
+    assert cache.get(original, "left tab", "flash") == HOME_TARGET
+    assert cache.get(blocked, "left tab", "flash") is None
+    cache.put(blocked, "left tab", "flash", HOME_TARGET)
+    assert cache.get(blocked, "left tab", "flash") is None
+
+
+def test_json_fallback_without_all_window_roots_cannot_reuse_coordinates(tmp_path):
+    """Helper 只返回 JSON 时可能只保留前景根和背景标签；窗口数不符时保留定位元素、拒绝缓存。"""
+    tree = [
+        {"window_id": 2, "window_layer": 5, "clickable": True, "bounds": "[0,0][200,400]"},
+        {"text": "Left", "clickable": True, "bounds": "[0,352][100,380]"},
+        {"text": "Right", "clickable": True, "bounds": "[100,352][200,380]"},
+    ]
+    _, nodes = AccessibilityClient._elements_from_dump({"window_count": 2, "elements": tree})
+    filtered = filter_ui_hierarchy(nodes, screen_width=200, screen_height=400)
+    assert [node["text"] for node in filtered if node.get("text")] == ["Left", "Right"]
+    blocked = _make_scope(tree=filtered)
+    cache = VisualLocationCache(tmp_path / "cache.sqlite3")
+    cache.put(blocked, "left tab", "flash", HOME_TARGET)
+    assert cache.get(blocked, "left tab", "flash") is None
 
 
 def test_bottom_controls_exclude_system_bar_and_full_width_cards_and_hit_across_list_changes(
@@ -220,7 +271,16 @@ def test_region_tolerates_minor_compression_noise_but_rejects_badge_change(tmp_p
 
 @pytest.mark.parametrize(
     "blocker_kind",
-    ["foreground_scrim", "labeled_root", "dialog", "keyboard", "scrollable", "foreign"],
+    [
+        "foreground_scrim",
+        "foreground_window",
+        "unknown_parent",
+        "labeled_root",
+        "dialog",
+        "keyboard",
+        "scrollable",
+        "foreign",
+    ],
 )
 def test_region_blocker_rejects_foreground_overlays_modals_and_scrollable_ancestors(
     tmp_path, blocker_kind
@@ -248,6 +308,13 @@ def test_region_blocker_rejects_foreground_overlays_modals_and_scrollable_ancest
                 "bounds": [0, 20, 200, 380],
             }
         )
+    elif blocker_kind == "foreground_window":
+        # Helper 先输出高层窗口。透明层即使不改变任何像素，仍拦截底栏触摸。
+        tree.insert(0, {**tree[0], "window-id": "2", "window-layer": "1"})
+    elif blocker_kind == "unknown_parent":
+        # 扁平树无窗口归属，数组中出现在前面的可点击层也可能是遮罩。
+        tree[0].pop("window-id")
+        tree[0].pop("window-layer")
     elif blocker_kind == "labeled_root":
         tree[0]["content-desc"] = "遮罩层"
     elif blocker_kind == "dialog":

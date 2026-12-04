@@ -1,8 +1,13 @@
 """通过真实文件、SQLite/WAL 和旧路径链接验证统一用户目录迁移。"""
 
 from contextlib import closing
+import os
+import logging
 from pathlib import Path
 import sqlite3
+import stat
+import subprocess
+import sys
 
 import pytest
 
@@ -193,3 +198,237 @@ def test_explicit_legacy_config_and_cache_names_are_migrated(tmp_path, monkeypat
     assert (root / "artemis.jsonc").read_text() == config.read_text()
     with closing(sqlite3.connect(root / ".cache/visual_locations.sqlite3")) as db:
         assert db.execute("SELECT key FROM locations").fetchone()[0] == "old"
+
+
+def test_relative_traces_requires_artemis_history(tmp_path, monkeypatch):
+    """同名项目目录即使有通用 SQLite 文件也不迁移，有 ARTEMIS 会话表后才映射到 traces。"""
+    project = tmp_path / "project"
+    old = project / "traces"
+    root = tmp_path / ".artemis"
+    database = old / "data_engine.db"
+    _database(database, "CREATE TABLE sessions(id INTEGER PRIMARY KEY)", [])
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("ARTEMIS_TRACES_DIR", "./traces")
+    assert old not in migration.legacy_sources(tmp_path)
+    assert not old.is_symlink()
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("DROP TABLE sessions")
+        db.execute("CREATE TABLE sessions(session_id TEXT PRIMARY KEY, initial_goal TEXT)")
+    assert old in migration.legacy_sources(tmp_path)
+    migrate_user_data([old], root)
+    assert old.resolve() == (root / "traces").resolve()
+
+
+@pytest.mark.parametrize("client_dir", [".gemini/jetski", "custom-client"])
+def test_shared_client_only_migrates_owned_files(tmp_path, monkeypatch, client_dir):
+    """保留客户端配置、外部链接和未登记文件，ARTEMIS 的会话、截图和设置仍能从旧路径读取。"""
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    old = tmp_path / client_dir
+    root = tmp_path / ".artemis"
+    database = old / "traces/data_engine.db"
+    _database(
+        database,
+        "CREATE TABLE sessions(session_id TEXT PRIMARY KEY, initial_goal TEXT)",
+        [("session-example", "test")],
+    )
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("CREATE TABLE images(image_name TEXT PRIMARY KEY)")
+        db.execute("INSERT INTO images VALUES ('screen-example')")
+    for name in ("traces/session-example/step.txt", "traces/images/screen-example.jpg"):
+        file = old / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(b"example")
+    (old / "artemis.jsonc").write_text("{}")
+    for name in ("mcp_config.json", ".env", "traces/unrelated.log", "traces/images/unrelated.jpg"):
+        (old / name).write_text("client only")
+    (old / "client-link").symlink_to(old / "mcp_config.json")
+    migrate_user_data([old], root)
+    assert old.is_dir() and not old.is_symlink()
+    assert not (old / "traces").is_symlink()
+    assert (old / "client-link").read_text() == "client only"
+    for name in ("mcp_config.json", ".env", "traces/unrelated.log", "traces/images/unrelated.jpg"):
+        assert (old / name).read_text() == "client only"
+        assert not (root / name).exists()
+    for name in (
+        "artemis.jsonc",
+        "traces/data_engine.db",
+        "traces/session-example/step.txt",
+        "traces/images/screen-example.jpg",
+    ):
+        assert (old / name).resolve() == (root / name).resolve()
+    migrate_user_data([old], root)
+    assert len(list((root / "backups").glob("migration-*"))) == 1
+
+
+@pytest.mark.parametrize("single_file", [True, False])
+def test_migration_waits_for_live_task_at_explicit_source(tmp_path, monkeypatch, single_file):
+    """自定义库文件和单独 traces 目录中的任务存活时，手动迁移拒绝移动，结束后可重试。"""
+    root = tmp_path / ".artemis"
+    source = tmp_path / ("history.dat" if single_file else "old-traces")
+    database = source if single_file else source / "data_engine.db"
+    monkeypatch.setenv("DATA_ENGINE_DB_PATH" if single_file else "ARTEMIS_TRACES_DIR", str(source))
+    with subprocess.Popen(
+        [sys.executable, "-I", "-c", "import time; time.sleep(60)", "artemis"]
+    ) as proc:
+        try:
+            _database(
+                database,
+                "CREATE TABLE sessions(session_id TEXT PRIMARY KEY, pid INTEGER, end_time REAL)",
+                [("live-example", proc.pid, None)],
+            )
+            with pytest.raises(BlockingIOError, match="in use"):
+                migrate_user_data([source], root)
+            assert not source.is_symlink() and database.is_file()
+            assert not (root / "traces/data_engine.db").exists()
+        finally:
+            proc.terminate()
+    migrate_user_data([source], root)
+    with closing(sqlite3.connect(root / "traces/data_engine.db")) as db:
+        assert db.execute("SELECT session_id FROM sessions").fetchone() == ("live-example",)
+
+
+def test_writer_starts_between_discovery_and_migration_lock(tmp_path, monkeypatch):
+    """前置检查后刚启动的任务由锁内复核拦住，重试时原始文件仍可迁移。"""
+    root, old = tmp_path / ".artemis", tmp_path / "legacy"
+    old.mkdir()
+    (old / "example.txt").write_text("example")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(migration, "legacy_sources", lambda *_: [old])
+    writer_states = iter((False, True, False, False))
+    monkeypatch.setattr(migration, "_has_live_writer", lambda _: next(writer_states))
+    migration.ensure_user_data(root)
+    assert not old.is_symlink() and not (root / "example.txt").exists()
+    migration.ensure_user_data(root, retry=True)
+    assert old.is_symlink() and (root / "example.txt").read_text() == "example"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 文件权限位由 umask 决定")
+def test_private_database_permissions_survive_merge_and_backup(tmp_path):
+    """普通 umask 下迁入和备份的 SQLite 均保留私密性，归档中的其他文件也有目录保护。"""
+    old, root = tmp_path / "legacy", tmp_path / ".artemis"
+    name = "cache-exploration.sqlite3"
+    schema = "CREATE TABLE exploration_tasks(id TEXT PRIMARY KEY)"
+    _database(old / name, schema, [("legacy",)])
+    (old / name).chmod(0o600)
+    previous_mask = os.umask(0o022)
+    try:
+        migrate_user_data([old], root)
+        other = tmp_path / "other"
+        _database(other / name, schema, [("other",)])
+        report = migrate_user_data([other], root)
+    finally:
+        os.umask(previous_mask)
+    backup = Path(report["backup"])
+    assert stat.S_IMODE((root / name).stat().st_mode) == 0o600
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o700
+    saved = next((backup / "canonical").rglob(name))
+    assert stat.S_IMODE(saved.stat().st_mode) == 0o600
+
+
+def test_previous_incorrect_root_links_only_warn_once(tmp_path, monkeypatch, caplog):
+    """对已确认指向整根的旧链接只提示一次，保留迁移后产生的内容，正常 traces 链接保持静默。"""
+    caplog.set_level(logging.WARNING, logger=migration.__name__)
+    root = tmp_path / ".artemis"
+    root.mkdir()
+    (root / "mcp_config.json").write_text("updated after migration")
+    client = tmp_path / ".gemini/jetski"
+    client.parent.mkdir()
+    client.symlink_to(root, target_is_directory=True)
+    traces = tmp_path / "project/traces"
+    traces.parent.mkdir()
+    traces.symlink_to(root, target_is_directory=True)
+    monkeypatch.chdir(traces.parent)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv("ARTEMIS_TRACES_DIR", "./traces")
+    # 本用例只检查两个曾被旧版本重定向的入口，隔离其他测试或安装留下的运行目录。
+    monkeypatch.setattr(
+        migration,
+        "legacy_sources",
+        lambda *_: [client, Path(os.environ["ARTEMIS_TRACES_DIR"]).absolute()],
+    )
+    migration.ensure_user_data(root)
+    migration.ensure_user_data(root, retry=True)
+    messages = [record.message for record in caplog.records if "migration backup" in record.message]
+    assert len(messages) == 1 and str(client) in messages[0] and str(traces) in messages[0]
+    assert client.resolve() == root and traces.resolve() == root
+    assert (client / "mcp_config.json").read_text() == "updated after migration"
+    caplog.clear()
+    proper = tmp_path / "other-traces"
+    (root / "traces").mkdir()
+    proper.symlink_to(root / "traces", target_is_directory=True)
+    monkeypatch.setenv("ARTEMIS_TRACES_DIR", str(proper))
+    migration.ensure_user_data(root, retry=True)
+    assert not caplog.records
+
+
+@pytest.mark.skipif(os.name != "posix", reason="仅 POSIX 使用用户/组/其他用户权限位")
+def test_startup_protects_only_the_owned_real_user_directory(tmp_path, monkeypatch):
+    """旧真实用户根收紧到仅属主可访问；更严模式不被放宽，管理员配置的外部软链接保持原状。"""
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(migration, "legacy_sources", lambda *_: [])
+    root = tmp_path / ".artemis"
+    root.mkdir()
+    root.chmod(0o755)
+    migration.ensure_user_data(root)
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    root.chmod(0o500)
+    try:
+        migration.ensure_user_data(root, retry=True)
+        assert stat.S_IMODE(root.stat().st_mode) == 0o500
+    finally:
+        root.chmod(0o700)
+    root.rmdir()
+    other = tmp_path / "external"
+    other.mkdir()
+    other.chmod(0o755)
+    root.symlink_to(other, target_is_directory=True)
+    migration.ensure_user_data(root, retry=True)
+    assert stat.S_IMODE(other.stat().st_mode) == 0o755
+
+
+def test_shared_wal_defers_open_connection_and_recovers_after_crash(tmp_path, monkeypatch):
+    """宿主独立任务库有活动 WAL 连接时保持原位，崩溃留下的已提交事务进入归档和合并库。"""
+    root = tmp_path / ".artemis"
+    client = tmp_path / ".gemini/jetski"
+    old = client / "traces/data_engine.db"
+    task_table = "CREATE TABLE sessions(session_id TEXT PRIMARY KEY, initial_goal TEXT)"
+    _database(root / "traces/data_engine.db", task_table, [("current", "test")])
+    _database(old, task_table, [])
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    with closing(sqlite3.connect(old)) as keeper:
+        keeper.execute("PRAGMA journal_mode=WAL")
+        keeper.execute("INSERT INTO sessions VALUES ('first','test')")
+        keeper.commit()
+        with pytest.raises(BlockingIOError):
+            migrate_user_data([client], root)
+        assert not old.is_symlink()
+    # 单独进程提交后直接退出，不让正常连接关闭顺手 checkpoint，以留下真实旧 WAL。
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import os, sqlite3, sys\n"
+            "db = sqlite3.connect(sys.argv[1])\n"
+            "db.execute(\"INSERT INTO sessions VALUES ('second','test')\")\n"
+            "db.commit()\nos._exit(0)",
+            str(old),
+        ],
+        check=True,
+    )
+    assert Path(str(old) + "-wal").stat().st_size > 0
+    report = migrate_user_data([client], root)
+    assert old.is_symlink() and not Path(str(old) + "-wal").exists()
+    assert not Path(str(old) + "-shm").exists()
+    with closing(sqlite3.connect(old)) as aliased, aliased:
+        aliased.execute("INSERT INTO sessions VALUES ('after','test')")
+    with closing(sqlite3.connect(root / "traces/data_engine.db")) as db:
+        assert {r[0] for r in db.execute("SELECT session_id FROM sessions")} == {
+            "after",
+            "current",
+            "first",
+            "second",
+        }
+    archived = next((Path(report["backup"]) / "sources").rglob("data_engine.db"))
+    with closing(sqlite3.connect(archived)) as db:
+        assert {r[0] for r in db.execute("SELECT session_id FROM sessions")} == {"first", "second"}
