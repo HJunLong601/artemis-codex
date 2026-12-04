@@ -725,30 +725,7 @@
 
           <div class="guide-card-body">
             @if (devicePlatform() === 'ios') {
-              <div class="ios-device-panel">
-                <button type="button" class="btn-restart-adb" [disabled]="isLoading()" (click)="refreshReadiness()">
-                  <span class="material-symbols-outlined">refresh</span>{{ '刷新设备状态' | t }}
-                </button>
-                @if (deviceProbe(); as probe) {
-                  <p><strong>{{ probe.summary | t }}</strong></p>
-                  <p role="status">{{ probe.description | t }}</p>
-                  @if (connectedDevices().length) {
-                    <label>{{ 'iOS 设备' | t }}
-                      <select [ngModel]="activeDevice()?.serial || ''" (ngModelChange)="selectIosDevice($event)">
-                        <option value="">{{ '自动选择唯一可用设备' | t }}</option>
-                        @for (dev of connectedDevices(); track dev.serial) {
-                          <option [value]="dev.serial">{{ dev.name || dev.model || dev.serial }} · {{ dev.os_version }} · {{ dev.state }}</option>
-                        }
-                      </select>
-                    </label>
-                  }
-                  @for (action of probe.actions; track $index) {
-                    <p>{{ action.label | t }} · {{ action.payload | t }}</p>
-                  }
-                } @else {
-                  <p role="status">{{ '正在检查 iOS 设备与驱动…' | t }}</p>
-                }
-              </div>
+              <app-ios-setup />
             } @else {
             <!-- STATE A: CONNECTED & READY -->
             @if (isDeviceReady()) {

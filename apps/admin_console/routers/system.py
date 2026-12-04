@@ -31,9 +31,11 @@ from artemis.core.diagnostics.adb_server_connection import (
 )
 from artemis.core.diagnostics.schema import SystemReadinessReport
 from apps.admin_console.routers.codex_auth import router as codex_auth_router
+from apps.admin_console.routers.ios_setup import router as ios_setup_router
 
 router = APIRouter(prefix="/api/system", tags=["system"])
 router.include_router(codex_auth_router)
+router.include_router(ios_setup_router)
 
 
 def _require_local_admin_request(request: Request) -> None:

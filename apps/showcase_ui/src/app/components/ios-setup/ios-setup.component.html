@@ -1,0 +1,78 @@
+<section [attr.aria-label]="'iOS 设置向导' | t">
+  <div class="toolbar">
+    <button type="button" (click)="refresh()" [disabled]="system.isLoading() || verifying()">{{ '重新检查' | t }}</button>
+    <span>{{ '依赖与签名检查会自动刷新' | t }}</span>
+  </div>
+
+  @if (system.connectedDevices().length) {
+    <label class="device-picker">{{ 'iOS 设备' | t }}
+      <select [ngModel]="system.activeDevice()?.serial || ''" (ngModelChange)="system.selectIosDevice($event)" [disabled]="verifying()">
+        <option value="">{{ '自动选择唯一可用设备' | t }}</option>
+        @for (device of system.connectedDevices(); track device.serial) {
+          <option [value]="device.serial">{{ device.name || device.model || device.serial }} · {{ device.os_version }} · {{ device.state }}</option>
+        }
+      </select>
+    </label>
+  }
+
+  <fieldset [disabled]="saving() || verifying()">
+    <legend>{{ '连接配置' | t }}</legend>
+    <div class="fields">
+      <label>{{ '控制方式' | t }}
+        <select [ngModel]="driver()" (ngModelChange)="driver.set($event)">
+          <option value="appium">Appium / XCUITest</option>
+          <option value="device-hub">Xcode Device Hub</option>
+        </select>
+      </label>
+      @if (driver() === 'appium') {
+        <label>Apple Team ID<input [ngModel]="teamId()" (ngModelChange)="teamId.set($event)" maxlength="10" placeholder="ABCDE12345"></label>
+        <label>WDA Bundle ID<input [ngModel]="bundleId()" (ngModelChange)="bundleId.set($event)" placeholder="com.example.WebDriverAgentRunner"></label>
+      }
+    </div>
+    <p>{{ 'iPhone 使用所选控制方式，模拟器使用 XCUITest。WDA 签名配置用于真机。' | t }}</p>
+    @if (driver() === 'appium') { <p>{{ 'WDA Bundle ID 填写基础标识，Appium 会自动添加 .xctrunner 后缀。' | t }}</p> }
+    @if (config(); as settings) {
+      <p>{{ '配置保存位置' | t }} <code>{{ settings.env_path }}</code></p>
+    }
+    <div class="actions">
+      <button type="button" (click)="save()" [disabled]="!config() || !dirty()">{{ (saving() ? '正在保存…' : '保存并重新检查') | t }}</button>
+      <button type="button" (click)="reload()">{{ '重新加载配置' | t }}</button>
+    </div>
+    @if (dirty()) { <p role="status">{{ '当前配置尚未应用，检查结果对应后台正在使用的配置。重新加载可读取其他页面或文件中的修改，保存并重新检查可应用当前配置。' | t }}</p> }
+  </fieldset>
+
+  @if (checks().length) {
+    <ol class="checks">
+      @for (check of checks(); track check.id) {
+        <li [class.passed]="check.status === 'pass' || check.id === 'control' && verified()" [class.failed]="check.status === 'fail'">
+          <details [open]="check.status === 'fail' || check.status === 'warn' && !(check.id === 'control' && verified())">
+            <summary>
+              <strong>{{ check.title | t }}</strong>
+              <span class="status">{{ (check.id === 'control' && verified() ? '已通过' : statusLabels[check.status]) | t }}</span>
+            </summary>
+            <p>{{ check.summary | t }}</p>
+            @if (check.status !== 'skipped') {
+              <ol class="steps">@for (step of check.steps; track $index) { <li>{{ step | t }}</li> }</ol>
+              @for (command of check.commands; track command) {
+                <div class="command"><code>{{ command }}</code><button type="button" (click)="copy(command)">{{ (copied() === command ? 'Copied!' : 'Copy') | t }}</button></div>
+              }
+              @if (check.documentation) { <a [href]="check.documentation" target="_blank" rel="noopener noreferrer">{{ '查看官方说明' | t }}</a> }
+            }
+          </details>
+        </li>
+      }
+    </ol>
+  } @else {
+    @if (system.deviceProbe(); as probe) {
+      <p role="alert">{{ probe.summary | t }} · {{ probe.description | t }}</p>
+      @for (action of probe.actions; track $index) { <p>{{ action.payload | t }}</p> }
+    } @else { <p role="status">{{ '正在检查 iOS 设备与驱动…' | t }}</p> }
+  }
+
+  <p>{{ '验证连接会启动设备驱动，XCUITest 首次连接可能构建并安装 WDA。' | t }}</p>
+  <button type="button" class="primary" (click)="verify()" [disabled]="!canVerify()">{{ (verifying() ? '正在验证连接…' : '验证连接') | t }}</button>
+  @if (verification(); as result) {
+    <p>{{ '截图字节数' | t }} {{ result.screenshot_bytes }} · {{ '控件数' | t }} {{ result.element_count }}</p>
+  }
+  @if (message()) { <p role="status" class="message">{{ message() | t }}</p> }
+</section>

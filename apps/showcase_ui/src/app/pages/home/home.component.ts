@@ -20,6 +20,7 @@ import { I18nService } from '../../core/i18n/i18n.service';
 
 import { Component, signal, computed, effect, inject, OnInit, OnDestroy, ChangeDetectionStrategy, viewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { IosSetupComponent } from '../../components/ios-setup/ios-setup.component';
 import { CodexAuthComponent } from '../../components/codex-auth/codex-auth.component';
 import { TaskSourceGroupSelectComponent } from '../../components/task-source-group-select/task-source-group-select.component';
 import { Router, RouterLink } from '@angular/router';
@@ -109,7 +110,7 @@ type AdbGuideTab = 'emulator' | 'usb' | 'wifi' | 'remote';
 @Component({
   selector: 'app-home',
   standalone: true,
-  imports: [TranslatePipe, FormsModule, CodexAuthComponent, TaskSourceGroupSelectComponent],
+  imports: [TranslatePipe, FormsModule, CodexAuthComponent, TaskSourceGroupSelectComponent, IosSetupComponent],
   templateUrl: './home.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
   styleUrl: './home.component.scss'
@@ -377,15 +378,11 @@ export class HomeComponent implements OnInit, OnDestroy {
   public configProbe = computed(() => this.systemService.configProbe());
   public adbProbe = computed(() => this.systemService.adbProbe());
   public devicePlatform = this.systemService.devicePlatform;
-  public deviceProbe = this.systemService.deviceProbe;
 
   public setDevicePlatform(platform: 'android' | 'ios'): void {
     this.systemService.setDevicePlatform(platform);
   }
 
-  public selectIosDevice(serial: string): void {
-    this.systemService.selectIosDevice(serial);
-  }
   public llmProbe = computed(() => this.systemService.llmProbe());
   public geminiProbe = computed(() => this.systemService.geminiProbe());
   public ocrProbe = computed(() => this.systemService.ocrProbe());

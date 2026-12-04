@@ -1210,51 +1210,14 @@ async def _collect_ios_probe(requested_device: str | None):
 
 
 async def _ios_device_smoke_test(device_id: str) -> dict[str, Any]:
-    """Connect the selected iOS driver and prove its available observation path."""
-    from artemis.controllers.controller_factory import get_controller
+    from artemis.core.diagnostics.ios_device_smoke import smoke_test_ios
 
-    started = time.monotonic()
-    descriptor = await device_registry.select_device_async(DevicePlatform.IOS, device_id)
-    context = ArtemisContext(
-        device=DeviceContext(
-            mobile_platform=DevicePlatform.IOS,
-            device_id=device_id,
-            device_kind=descriptor.kind.value,
-            device_name=descriptor.name,
-            device_width=1179,
-            device_height=2556,
-        )
-    )
-    controller = get_controller(context)
     try:
-        await controller.driver.connect()
-        screen = await controller.driver.get_screen_data(skip_settling=True)
-        return {
-            "ok": bool(screen.screenshot_bytes)
-            and (
-                descriptor.kind == DeviceKind.PHYSICAL
-                and os.environ.get("ARTEMIS_IOS_PHYSICAL_DRIVER", "device-hub").strip().lower()
-                == "device-hub"
-                or bool(screen.ui_hierarchy_xml)
-            ),
-            "platform": DevicePlatform.IOS.value,
-            "serial": device_id,
-            "elapsed_seconds": round(time.monotonic() - started, 2),
-            "screenshot_bytes": len(screen.screenshot_bytes),
-            "element_count": len(screen.ui_elements),
-            "error": None,
-            "fix": [],
-        }
+        return await smoke_test_ios(device_id)
     except Exception as exc:
         return _probe_unavailable(
-            device_id,
-            f"iOS device smoke test raised {exc.__class__.__name__}: {exc}",
+            device_id, f"iOS device smoke test raised {exc.__class__.__name__}: {exc}"
         )
-    finally:
-        try:
-            await controller.cleanup()
-        except Exception as exc:
-            logger.debug(f"iOS diagnostic cleanup failed: {exc}")
 
 
 async def _diagnose_ios(

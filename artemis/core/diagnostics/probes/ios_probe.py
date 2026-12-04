@@ -19,6 +19,8 @@ from artemis.core.diagnostics.schema import (
     ProbeStatus,
 )
 from artemis.runtime import DeviceDescriptor, DeviceKind, device_registry
+from artemis.core.diagnostics.ios_setup import setup_checks
+from artemis.core.diagnostics.ios_signing import inspect_wda_signing, signing_configuration
 
 
 def ios_device_info(device: DeviceDescriptor) -> DeviceInfo:
@@ -47,6 +49,10 @@ def _ios_toolchain_status() -> dict[str, Any]:
         "xcuitest_driver_installed": False,
         "driver_check_error": None,
         "apple_development_identity_available": None,
+        "node_installed": bool(shutil.which("node")),
+        "npm_installed": bool(shutil.which("npm")),
+        "full_xcode_selected": False,
+        "xcode_version": None,
     }
     if sys.platform == "darwin" and shutil.which("xcodebuild"):
         try:
@@ -59,6 +65,19 @@ def _ios_toolchain_status() -> dict[str, Any]:
                 check=False,
             )
             match = re.search(r"^Xcode (\d+)", version.stdout, flags=re.MULTILINE)
+            developer_dir = os.environ.get("DEVELOPER_DIR", "").strip().rstrip("/")
+            if not developer_dir:
+                selected = subprocess.run(
+                    ["xcode-select", "-p"], capture_output=True, text=True, timeout=3, check=False
+                )
+                if selected.returncode == 0:
+                    developer_dir = selected.stdout.strip().rstrip("/")
+            if developer_dir.endswith(".app"):
+                developer_dir += "/Contents/Developer"
+            status["full_xcode_selected"] = bool(
+                version.returncode == 0 and match and developer_dir.endswith("/Contents/Developer")
+            )
+            status["xcode_version"] = version.stdout.splitlines()[0] if match else None
             status["device_hub_supported"] = (
                 version.returncode == 0 and match is not None and int(match.group(1)) >= 27
             )
@@ -75,6 +94,7 @@ def _ios_toolchain_status() -> dict[str, Any]:
                 check=False,
             )
             if identities.returncode == 0:
+                status["_identity_output"] = identities.stdout
                 status["apple_development_identity_available"] = bool(
                     re.search(r"Apple Development:|iPhone Developer:", identities.stdout)
                 )
@@ -82,6 +102,14 @@ def _ios_toolchain_status() -> dict[str, Any]:
             pass
     if not appium:
         return status
+    try:
+        version = subprocess.run(
+            [appium, "--version"], capture_output=True, text=True, timeout=3, check=False
+        )
+        status["appium_version"] = version.stdout.strip() if version.returncode == 0 else None
+        status["appium_supported"] = bool(re.match(r"^3\.", status["appium_version"] or ""))
+    except (OSError, subprocess.SubprocessError):
+        status["appium_supported"] = False
     try:
         result = subprocess.run(
             [appium, "driver", "list", "--installed", "--json"],
@@ -144,6 +172,15 @@ async def _collect_ios_probe(
                 payload="Install stable Xcode and select its Developer directory.",
             )
         )
+    elif toolchain.get("full_xcode_selected") is False:
+        missing.append("Full Xcode is not selected")
+        actions.append(
+            ProbeAction(
+                action_type="hint",
+                label="Select full Xcode",
+                payload="Open Xcode Settings → Locations and select its Command Line Tools.",
+            )
+        )
     devices: list[DeviceDescriptor] = []
     discovery_error: str | None = None
     if not missing:
@@ -168,6 +205,12 @@ async def _collect_ios_probe(
     backend = None
     if target:
         backend = physical_backend if target.kind == DeviceKind.PHYSICAL else "appium"
+    signing = None
+    if target and target.kind == DeviceKind.PHYSICAL and backend == "appium":
+        signing = await asyncio.to_thread(
+            inspect_wda_signing, target.device_id, toolchain.pop("_identity_output", None)
+        )
+    toolchain.pop("_identity_output", None)
     if backend is not None and backend not in {"device-hub", "appium"}:
         missing.append("ARTEMIS_IOS_PHYSICAL_DRIVER is invalid")
         actions.append(
@@ -191,6 +234,13 @@ async def _collect_ios_probe(
         actions.append(
             ProbeAction(
                 action_type="command", label="Install Appium", payload="npm install -g appium"
+            )
+        )
+    elif backend == "appium" and toolchain.get("appium_supported") is False:
+        missing.append("Appium 3 is required")
+        actions.append(
+            ProbeAction(
+                action_type="command", label="Install Appium 3", payload="npm install -g appium@3"
             )
         )
     elif backend == "appium" and not toolchain["xcuitest_driver_installed"]:
@@ -300,6 +350,11 @@ async def _collect_ios_probe(
                 "toolchain": toolchain,
                 "devices": [_public_ios_device(device) for device in devices],
                 "active_device": ios_device_info(target).model_dump() if target else None,
+                "setup_checks": setup_checks(
+                    toolchain, target, backend or physical_backend, signing
+                ),
+                "signing": signing,
+                "configuration": signing_configuration(),
             },
             actions=actions,
         ),

@@ -1,6 +1,7 @@
 """Regressions for Web iOS readiness and platform-specific report caching."""
 
 import asyncio
+import subprocess
 from unittest.mock import AsyncMock
 
 import pytest
@@ -10,6 +11,27 @@ from artemis.core.diagnostics.engine import ReadinessEngine
 from artemis.core.diagnostics.probes import ios_probe
 from artemis.core.diagnostics.schema import ProbeStatus
 from artemis.runtime import DeviceDescriptor, DeviceKind, DeviceState
+
+
+@pytest.mark.parametrize(
+    "developer_dir",
+    ["/Applications/Xcode-beta.app/Contents/Developer", "/Applications/Xcode-beta.app"],
+)
+def test_full_xcode_check_respects_explicit_developer_directory(monkeypatch, developer_dir):
+    monkeypatch.setattr(ios_probe.sys, "platform", "darwin")
+    monkeypatch.setenv("DEVELOPER_DIR", developer_dir)
+    monkeypatch.setattr(
+        ios_probe.shutil, "which", lambda name: None if name == "appium" else "/usr/bin/" + name
+    )
+
+    def run(command, **kwargs):
+        # A selected CLT directory must not override a working DEVELOPER_DIR.
+        assert command[0] != "xcode-select"
+        output = "Xcode 27.0\nBuild version 1\n" if command[0] == "xcodebuild" else ""
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    monkeypatch.setattr(ios_probe.subprocess, "run", run)
+    assert ios_probe._ios_toolchain_status()["full_xcode_selected"] is True
 
 
 @pytest.fixture
@@ -51,6 +73,11 @@ async def test_web_readiness_accepts_device_hub_phone_without_android_tools(ios_
     assert report.active_device.serial == "PHONE-1"
     assert report.active_device.platform == "ios"
     assert report.probes[0].metadata["devices"][0]["serial"] == "PHONE-1"
+    hub_check = next(
+        check for check in report.probes[0].metadata["setup_checks"] if check["id"] == "device_hub"
+    )
+    # Xcode's version alone cannot prove a visible window or macOS permissions.
+    assert hub_check["status"] == "warn"
     discover.assert_awaited_once_with(DevicePlatform.IOS)
     engine._adb_probe.probe.assert_not_awaited()
 

@@ -46,6 +46,10 @@ Artemis 不读取或复制认证令牌。
 
 ## iOS 设备配置
 
+在后台的设置向导中，将设备平台切换到 **iOS**。页面会自动检查 Mac/Xcode、自动化依赖与设备连接。选择 Appium/XCUITest 后，可直接填写并保存 Team ID 和 WDA Bundle ID，配置写入 `~/.artemis/.env`。
+
+真机的 WDA 检查会核对有效开发签名身份，以及本机描述文件的 Team、Runner Bundle ID、设备 UDID、有效期和对应证书。需要处理的项目会展开具体操作步骤和可复制的命令。最后点击 **验证连接**，实际启动驱动并读取当前画面与控件。首次 XCUITest 连接可能构建和安装 WDA，手机应保持解锁并完成系统提示。
+
 ### iOS 模拟器
 
 在 Xcode 安装目标 iOS Simulator Runtime，然后运行 `./start.sh --with-ios` 准备 Appium 3 和兼容的 XCUITest Driver。用 `bash scripts/setup_ios.sh --check` 检查依赖。启动模拟器后，可按它的 UDID 运行任务。
@@ -65,7 +69,7 @@ uv run artemis run "打开设置，查看 iOS 版本" --profile flash --platform
 2. 在 Xcode 的 Device Hub 中选中 iPhone 并点击 **View Screen**。在 macOS 系统设置中，给运行 ARTEMIS 的终端或 IDE 授予辅助功能和屏幕录制权限。[Apple 窗口操作说明](https://developer.apple.com/documentation/xcode/interacting-with-your-app-in-the-ios-or-ipados-simulator)
 3. 运行 `bash scripts/setup_ios.sh --device-hub` 检查依赖。用 `mobile_diagnose(device_platform="ios", device_serial="ios:YOUR_PHYSICAL_UDID", probe_device=true)` 检查截图与窗口匹配。
 
-需要控件层级、文本输入或无界面运行时，可切换到 Appium/XCUITest。先为 WebDriverAgent 准备开发签名和匹配的 Provisioning Profile，再将以下配置写入本机 `.env`。[Appium 真机准备](https://appium.github.io/appium-xcuitest-driver/latest/getting-started/device-setup/) · [签名配置](https://appium.github.io/appium-xcuitest-driver/latest/getting-started/provisioning-profile/)
+需要控件层级、文本输入或无界面运行时，可切换到 Appium/XCUITest。先为 WebDriverAgent 准备开发签名和匹配的 Provisioning Profile，再通过后台向导保存配置，或写入 `~/.artemis/.env`。[Appium 真机准备](https://appium.github.io/appium-xcuitest-driver/latest/getting-started/device-setup/) · [签名配置](https://appium.github.io/appium-xcuitest-driver/latest/getting-started/provisioning-profile/)
 
 ```dotenv
 ARTEMIS_IOS_PHYSICAL_DRIVER=appium
