@@ -69,7 +69,7 @@ Run `.\start.bat` in Windows PowerShell or `./start.sh` on macOS or Linux. Follo
 | [Codex sign-in](#model-configuration) | Use your local Codex account to operate a phone. Core workflows need no separate API key. |
 | [Wi-Fi ADB](#wifi-adb) | Switch an authorized USB phone to Wi-Fi or use a pairing code on Android 11 and later. |
 | [Page cache and learning](#visual-location-cache) | Let ARTEMIS remember control positions and reuse them when it returns to a page. |
-| [Source binding](./docs/source-binding.md) | Bind an Android app to its local source to use control IDs and labels before visual locating. Supports Flutter, React Native, Android Views, and Jetpack Compose, including projects that mix these stacks. |
+| [Source binding](#source-binding) | Bind an Android app to its local source to use control IDs and labels before visual locating. Supports Flutter, React Native, Android Views, and Jetpack Compose, including projects that mix these stacks. |
 | [Android devices](./docs/testing.md#android-emulator-without-a-physical-device) | Prefer an idle phone or discover and start an installed emulator. |
 | [iOS devices](./docs/macos-support_EN.md#ios-devices) | Control iOS Simulator on a Mac. Paired iPhones support screen mirroring and recording. Automated taps on physical iPhones still await verification. |
 
@@ -116,6 +116,22 @@ Open **Page Cache** to see learned controls, warm the current page, or explore a
 
 <p align="center">
   <img src="./docs/assets/console-page-cache-en.jpg" alt="Full English page cache dashboard with learning controls, cumulative reuse metrics, device capacity, and WanAndroid page details" width="100%" />
+</p>
+
+<a id="source-binding"></a>
+
+### Source binding and locating comparison
+
+Open **Project Source** to bind an Android package to its main project and additional source directories. Supports **Flutter, React Native, Android Views, and Jetpack Compose**, including mixed-stack projects. Keep multiple source groups for the same app and select the group matching the installed build when running a task.
+
+Source lookup is read-only. For unresolved targets, control IDs, labels, and accessibility hints from source provide additional evidence. Coordinates are accepted only when the live UI tree confirms one visible, enabled, clickable control; otherwise, ARTEMIS continues through the existing locating flow.
+
+The page shows cumulative source-assisted hits, fallbacks, and average time per batch. Use the read-only **device localization comparison** to compare accuracy, vision calls, and elapsed time on the same frame. It uses local locating by default; screenshot authorization enables the configured vision fallback. [Source binding guide](./docs/source-binding.md)
+
+![Source binding flow: unresolved targets use source hints, then the live UI tree confirms a unique clickable control or the target continues through the existing fallback.](./docs/assets/source-binding-flow-en.png)
+
+<p align="center">
+  <img src="./docs/assets/console-source-binding-en.jpg" alt="Full English Project Source page showing source-assisted locating statistics, the WanAndroid source group, and read-only device comparison controls" width="100%" />
 </p>
 
 ---

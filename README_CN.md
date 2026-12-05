@@ -69,7 +69,7 @@ Windows PowerShell 运行 `.\start.bat`，macOS 或 Linux 运行 `./start.sh`。
 | [Codex 接入](#model-configuration) | 用本机已登录的 Codex 操作手机，核心流程无需另配 API Key。 |
 | [Wi-Fi ADB](#wifi-adb) | 将已授权的 USB 手机切换为无线连接，也可以在 Android 11 及以上用配对码连接。 |
 | [页面缓存与学习](#visual-location-cache) | 让 ARTEMIS 记住控件位置，下次回到同一页面时复用。 |
-| [源码绑定](./docs/source-binding_CN.md) | 将 Android App 绑定到本机源码，在视觉定位前用控件 ID 和文案辅助查找。支持 Flutter、React Native、Android Views 和 Jetpack Compose，也支持混合使用这些技术栈的工程。 |
+| [源码绑定](#source-binding) | 将 Android App 绑定到本机源码，在视觉定位前用控件 ID 和文案辅助查找。支持 Flutter、React Native、Android Views 和 Jetpack Compose，也支持混合使用这些技术栈的工程。 |
 | [Android 设备](./docs/testing.md#android-emulator-without-a-physical-device) | 优先使用空闲真机，也可发现并启动已安装的模拟器。 |
 | [iOS 设备](./docs/macos-support.md#ios-devices) | 在 Mac 上控制 iOS 模拟器。已配对的 iPhone 可投屏和录屏，真机自动点击仍待验证。 |
 
@@ -116,6 +116,22 @@ Windows PowerShell 运行 `.\start.bat`，macOS 或 Linux 运行 `./start.sh`。
 
 <p align="center">
   <img src="./docs/assets/console-page-cache-zh.jpg" alt="完整中文页面缓存后台，含学习入口、累计复用效果、设备容量及玩安卓页面明细" width="100%" />
+</p>
+
+<a id="source-binding"></a>
+
+### 源码绑定与定位对照
+
+打开 **工程源码**，将 Android 应用包名绑定到本机的主工程和附加源码目录。支持 **Flutter、React Native、Android Views 和 Jetpack Compose**，也支持混合工程。同一应用可以维护多个源码组，运行任务时选择与设备安装版本匹配的一组。
+
+源码查找只读进行。常规定位未解决的目标，可用源码中的控件 ID、文案和无障碍标签补充线索。只有实时 UI 树确认目标唯一、可见、启用且可点击时，才采纳坐标；证据不足时继续走原定位流程。
+
+页面可查看源码定位累计命中、回退数和每批平均耗时，也能通过只读的 **真机定位对照**，在同一帧比较定位正确性、视觉调用次数和耗时。默认使用本地定位，授权发送截图后可加入配置的视觉模型回退。[源码绑定指南](./docs/source-binding_CN.md)
+
+![源码绑定流程：常规定位未解决的目标使用源码线索，实时 UI 树确认唯一可点击控件后返回坐标，否则继续原定位流程。](./docs/assets/source-binding-flow-cn.png)
+
+<p align="center">
+  <img src="./docs/assets/console-source-binding-zh.jpg" alt="完整中文工程源码页面，展示源码辅助定位统计、玩安卓源码组和只读真机定位对照表单" width="100%" />
 </p>
 
 ---
