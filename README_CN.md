@@ -83,17 +83,17 @@ Windows PowerShell 运行 `.\start.bat`，macOS 或 Linux 运行 `./start.sh`。
 从首页检查设备、输入任务，并在 Flash 和 Pro 之间选择运行模式。
 
 <p align="center">
-  <img src="./docs/assets/fork-console-overview.png" alt="ARTEMIS Codex 首页，含环境检查、任务输入、页面缓存和模型配置入口" width="100%" />
+  <img src="./docs/assets/console-home-zh.jpg" alt="完整中文控制台首页，含导航、任务输入、Flash 与 Pro 模式以及推荐任务" width="100%" />
 </p>
 
 <a id="wifi-adb"></a>
 
 ### 无线连接
 
-手机已通过 USB 授权时，点“自动连接 Wi-Fi ADB”即可切换。下图是 Android 11 及以上的无线配对入口。[无线连接指南](./docs/testing.md#wireless-adb-pairing-and-connection)
+手机已通过 USB 授权时，点“自动连接 Wi-Fi ADB”即可切换。下方完整设置页面也展示了 Android 11 及以上的无线配对入口。[无线连接指南](./docs/testing.md#wireless-adb-pairing-and-connection)
 
 <p align="center">
-  <img src="./docs/assets/wireless-adb-pairing.png" alt="Wi-Fi ADB 手动配对界面：设备 IP、配对端口、配对码与连接端口" width="840" />
+  <img src="./docs/assets/console-wireless-adb-zh.jpg" alt="完整中文系统设置页面，含环境检查、Codex 认证、已连接设备及 Wi-Fi ADB 配对和连接表单" width="100%" />
 </p>
 
 <a id="model-configuration"></a>
@@ -103,8 +103,7 @@ Windows PowerShell 运行 `.\start.bat`，macOS 或 Linux 运行 `./start.sh`。
 在后台选择默认模型、备用模型，也可以给不同任务角色分配模型。[模型设置](./docs/model-settings.md) · [Codex 登录](./docs/codex-client-provider.md)
 
 <p align="center">
-  <img src="./docs/assets/model-settings.png" alt="后台主模型与备用模型配置" width="360" />
-  <img src="./docs/assets/codex-model-picker.png" alt="本机 Codex 客户端模型选择列表" width="420" />
+  <img src="./docs/assets/console-model-settings-zh.jpg" alt="完整中文模型配置页面，含 Codex 模型选择、主模型与备用模型、角色配置及凭证管理" width="100%" />
 </p>
 
 <a id="visual-location-cache"></a>
@@ -116,8 +115,7 @@ Windows PowerShell 运行 `.\start.bat`，macOS 或 Linux 运行 `./start.sh`。
 ![页面缓存流程：预热或探索时学习控件位置。任务需要视觉定位时先核对缓存，匹配就复用，否则从截图重新定位并保存可复用的位置。](./docs/assets/page-cache-flow-cn.png)
 
 <p align="center">
-  <img src="./docs/assets/visual-cache-dashboard.jpg" alt="页面缓存后台总览、累计缓存效果和页面学习状态" width="480" />
-  <img src="./docs/assets/cache-exploration-unlimited.png" alt="探索学习任务设置：时长预算和可选步数、Token 限制" width="320" />
+  <img src="./docs/assets/console-page-cache-zh.jpg" alt="完整中文页面缓存后台，含学习入口、累计复用效果、设备容量及玩安卓页面明细" width="100%" />
 </p>
 
 ---
@@ -349,9 +347,9 @@ if __name__ == "__main__":
 ## 使用方式
 
 <p align="center">
-  <img src="./docs/assets/artemis-ui-showcase.png" alt="Artemis 可视化控制台" width="100%" />
+  <img src="./docs/assets/console-workspace-zh.jpg" alt="当前中文工作区完整视图，展示已完成的系统设置只读导航、执行轨迹和验收报告" width="100%" />
   <br />
-  <sub><b>控制台功能概览</b>：<b>① 视图切换</b>（主页与工作区） · <b>② 运行模式与回放</b>（Flash/Pro 状态与视频回放） · <b>③ 实时感知推理流</b>（动作感知、目标坐标与结构化总结） · <b>④ 提示词输入坞 (Prompt Dock)</b>（自然语言下发） · <b>⑤ 任务队列看板</b>（生命周期与历史回溯）</sub>
+  <sub><b>完整工作区</b>：左侧展示已记录的操作轨迹与推理过程，右侧展示任务笔记和验收报告。任务内容保留原文。</sub>
 </p>
 
 * **Web 可视化测试控制台 (`uv run artemis ui`)**：集成设备实时投屏与交互面板，支持通过自然语言下发测试用例，实时观测推理步骤、操作轨迹、截图留存与异常状态回放；支持在任意终端使用 `uv run artemis restart`、`uv run artemis stop`、`uv run artemis status` 一键重启、关停或查看服务状态；

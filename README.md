@@ -83,17 +83,17 @@ Run `.\start.bat` in Windows PowerShell or `./start.sh` on macOS or Linux. Follo
 Check your device, enter a task, and choose Flash or Pro from the home screen.
 
 <p align="center">
-  <img src="./docs/assets/fork-console-overview.png" alt="ARTEMIS Codex home with environment checks, task input, page cache and model settings" width="100%" />
+  <img src="./docs/assets/console-home-en.jpg" alt="Full English console home page with navigation, task input, Flash and Pro modes, and recommended tasks" width="100%" />
 </p>
 
 <a id="wifi-adb"></a>
 
 ### Wireless connections
 
-Choose **Auto-connect Wi-Fi ADB** for a phone already authorized over USB. The screenshot shows the pairing form for Android 11 and later. [Wireless connection guide](./docs/testing.md#wireless-adb-pairing-and-connection)
+Choose **Auto-connect Wi-Fi ADB** for a phone already authorized over USB. The complete setup page below also includes the pairing form for Android 11 and later. [Wireless connection guide](./docs/testing.md#wireless-adb-pairing-and-connection)
 
 <p align="center">
-  <img src="./docs/assets/wireless-adb-pairing.png" alt="Manual Wi-Fi ADB pairing: device IP, pairing port, code, and connection port" width="840" />
+  <img src="./docs/assets/console-wireless-adb-en.jpg" alt="Full English system setup page with environment checks, Codex authentication, connected device, and Wi-Fi ADB pairing and connection controls" width="100%" />
 </p>
 
 <a id="model-configuration"></a>
@@ -103,8 +103,7 @@ Choose **Auto-connect Wi-Fi ADB** for a phone already authorized over USB. The s
 Choose a default and a fallback model, or assign a model to a particular role. [Model settings guide](./docs/model-settings_EN.md) · [Codex sign-in](./docs/codex-client-provider_EN.md)
 
 <p align="center">
-  <img src="./docs/assets/model-settings.png" alt="Console settings for the primary and fallback models" width="360" />
-  <img src="./docs/assets/codex-model-picker.png" alt="Model selection from the local Codex client" width="420" />
+  <img src="./docs/assets/console-model-settings-en.jpg" alt="Full English model settings page with the Codex model selector, primary and fallback models, role overrides, and credential controls" width="100%" />
 </p>
 
 <a id="visual-location-cache"></a>
@@ -116,8 +115,7 @@ Open **Page Cache** to see learned controls, warm the current page, or explore a
 ![Page cache flow: warmup and exploration learn control positions. Visual targeting reuses a matching position or locates the control in the screenshot and saves reusable results.](./docs/assets/page-cache-flow-en.png)
 
 <p align="center">
-  <img src="./docs/assets/visual-cache-dashboard.jpg" alt="Page cache overview, reuse metrics, and learning state" width="480" />
-  <img src="./docs/assets/cache-exploration-unlimited.png" alt="Exploration settings with time and optional action/Token budgets" width="320" />
+  <img src="./docs/assets/console-page-cache-en.jpg" alt="Full English page cache dashboard with learning controls, cumulative reuse metrics, device capacity, and WanAndroid page details" width="100%" />
 </p>
 
 ---
@@ -348,9 +346,9 @@ if __name__ == "__main__":
 ## Usage Modes
 
 <p align="center">
-  <img src="./docs/assets/artemis-ui-showcase-en.png" alt="Artemis Web Console" width="100%" />
+  <img src="./docs/assets/console-workspace-en.jpg" alt="Current English workspace showing a completed read-only Settings navigation run, execution trace, and report; recorded task content remains in its original language" width="100%" />
   <br />
-  <sub><b>Console Overview</b>: <b>① View Switcher</b> (Home / Workspace) · <b>② Model & Replay</b> (Flash/Pro status & video replay) · <b>③ Live Agent Stream</b> (Action perception, target coordinates & structured results) · <b>④ Prompt Dock</b> (Natural language dispatch) · <b>⑤ Task Queue & Dashboard</b> (Lifecycle & history)</sub>
+  <sub><b>Full workspace</b>: recorded agent actions and reasoning on the left; task notes and the report on the right. Recorded task content remains in its original language.</sub>
 </p>
 
 * **Web Visual Test Console (`uv run artemis ui`)**: Real-time screen projection and interactive panel, supporting natural language test dispatch, live reasoning telemetry, action trajectories, and execution replay; manage server lifecycle anytime from any terminal using `uv run artemis restart`, `uv run artemis stop`, and `uv run artemis status`;
