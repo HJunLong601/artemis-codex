@@ -28,6 +28,45 @@ _WARNED_ROOT_LINKS: set[Path] = set()
 _INITIALIZING = threading.RLock()
 # 任务、缓存及探索库历来使用的后缀；自定义文件名按标准目标后缀识别。
 _DATABASE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
+_MCP_LOGS = (
+    "mcp_stderr.log",
+    "mcp_stderr.log.old",
+    "mcp_launch_debug.log",
+    "mcp_launch_debug.log.old",
+)
+
+
+def _is_link(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
+def _runtime_entries(folder: Path, root: Path) -> list[tuple[Path, Path]]:
+    """scratch 和 .cache 还存有测试库、用户脚本和工具链，只接管已知运行文件。"""
+    if _is_link(folder):
+        return []
+    if folder.name == "scratch":
+        target, names = root / "logs/mcp", _MCP_LOGS
+    else:
+        target, names = root / ".cache", ("visual_locations.sqlite3",)
+    return [
+        (folder / name, target / name)
+        for name in names
+        if (folder / name).is_file() and not _is_link(folder / name)
+    ]
+
+
+def _has_checkout_data(checkout: Path, root: Path) -> bool:
+    """不要因为源码目录还留着脚本、工具缓存或模板就反复发起迁移。"""
+    return any(
+        (checkout / name).exists() and not _is_link(checkout / name)
+        for name in (
+            "traces",
+            ".env",
+            "app-projects.json",
+            "cache-exploration.sqlite3",
+            ".artemis_env",
+        )
+    ) or any(_runtime_entries(checkout / folder, root) for folder in ("scratch", ".cache"))
 
 
 def _has_session_table(path: Path) -> bool:
@@ -91,7 +130,9 @@ def legacy_sources(home: Path, checkout: Path | None = None) -> list[Path]:
             ("traces", "data_engine.db"),
             (".cache", "visual_locations.sqlite3"),
         ):
-            if (package_root / relative / sentinel).is_file():
+            if (package_root / relative / sentinel).is_file() and not _is_link(
+                package_root / relative / sentinel
+            ):
                 candidates.append(package_root / relative)
     if checkout is not None:
         candidates.append(checkout)
@@ -228,20 +269,17 @@ def ensure_user_data(root: Path, checkout: Path | None = None, *, retry: bool = 
             path
             for path in sources
             if path.exists()
-            and not path.is_symlink()
+            and not _is_link(path)
             and not path.resolve().is_relative_to(root.resolve())
             and not root.resolve().is_relative_to(path.resolve())
         ]
         # 源码模板不是用户数据。只有实际运行产物存在，才需要迁移当前 checkout。
-        if checkout in pending and not any(
-            (checkout / name).exists() and not (checkout / name).is_symlink()
-            for name in ("traces", ".cache", ".env", "scratch")
-        ):
+        if checkout is not None and checkout in pending and not _has_checkout_data(checkout, root):
             pending.remove(checkout)
         if not pending or _has_live_writer([root, *pending]):
             return
         try:
-            report = migrate_user_data(pending, root)
+            report = migrate_user_data(pending, root, automatic=True)
             logging.getLogger(__name__).info(
                 "ARTEMIS data migration completed: %s files", report["files"]
             )
@@ -322,6 +360,27 @@ def _shared_client_entries(source: Path, root: Path) -> list[tuple[Path, Path]]:
     ]
 
 
+def _table_keys(table: str, info: list) -> list[str]:
+    keys = [row[1] for row in sorted(info, key=lambda row: row[5]) if row[5]]
+    if not keys:
+        raise ValueError(f"Cannot safely merge table without primary key: {table}")
+    return keys
+
+
+def _preflight_database(source: Path, target: Path) -> None:
+    """在写入备份和同目录其他文件前识别损坏的库和不能按主键合并的表。"""
+    with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as old:
+        tables = old.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        if not target.exists():
+            return
+        with closing(sqlite3.connect(target.resolve().as_uri() + "?mode=ro", uri=True)) as new:
+            if not new.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
+                return  # 空库仍允许通过 SQLite backup 完整复制。
+        for (table,) in tables:
+            if not table.startswith(("sqlite_", "migration_")):
+                _table_keys(table, old.execute(f"PRAGMA table_info({_quote(table)})").fetchall())
+
+
 def _merge_database(source: Path, target: Path) -> None:
     """按主键合并数据库并事务提交；source 只读，target 可新增列和表。
 
@@ -350,9 +409,7 @@ def _merge_database(source: Path, target: Path) -> None:
                     ).fetchone():
                         new.execute(ddl)
                     info = old.execute(f"PRAGMA table_info({_quote(table)})").fetchall()
-                    keys = [row[1] for row in sorted(info, key=lambda row: row[5]) if row[5]]
-                    if not keys:
-                        raise ValueError(f"Cannot safely merge table without primary key: {table}")
+                    keys = _table_keys(table, info)
                     present = {row[1] for row in new.execute(f"PRAGMA table_info({_quote(table)})")}
                     for column in info:
                         if column[1] not in present:
@@ -489,15 +546,21 @@ def _merge_file(source: Path, target: Path, backup: Path) -> None:
         saved = backup / hashlib.sha256(str(target).encode()).hexdigest() / target.name
         if not saved.exists():
             saved.parent.mkdir(parents=True, exist_ok=True)
-            if is_db:
-                _prepare_private_database(saved)
-                with (
-                    closing(sqlite3.connect(target)) as db,
-                    closing(sqlite3.connect(saved)) as copy,
-                ):
-                    db.backup(copy)
-            else:
-                shutil.copy2(target, saved)
+            # 重试只复用已完整落盘的原始快照，不把中断的复制当作有效备份。
+            temporary = saved.with_name(".snapshot-" + uuid4().hex[:8])
+            try:
+                if is_db:
+                    _prepare_private_database(temporary)
+                    with (
+                        closing(sqlite3.connect(target)) as db,
+                        closing(sqlite3.connect(temporary)) as copy,
+                    ):
+                        db.backup(copy)
+                else:
+                    shutil.copy2(target, temporary)
+                temporary.replace(saved)
+            finally:
+                temporary.unlink(missing_ok=True)
     if is_db:
         _merge_database(source, target)
     elif not target.exists():
@@ -552,19 +615,20 @@ def _merge_file(source: Path, target: Path, backup: Path) -> None:
                 set_key(target, key, value)
 
 
-def migrate_user_data(sources: list[Path], root: Path) -> dict:
+def migrate_user_data(sources: list[Path], root: Path, *, automatic: bool = False) -> dict:
     """合并 sources 中的旧运行数据到 root；锁内仍有任务写入时抛出 BlockingIOError。
 
     源码目录只迁移运行产物，不移动源码和版本化模板。成功后旧运行目录
     改为链接，原文件归档在 root/backups 下；失败不删除来源，重复执行跳过
     已指向目标的链接。跨平台无链接权限时保留原目录并抛错，不能假报成功。
+    automatic 表示启动时自动发现的来源。已经迁完的入口会从下次发现结果中消失。
     """
     root = root.expanduser().resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    backup = (
+    completed = (
         root / "backups" / ("migration-" + time.strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:8])
     )
-    report = {"root": str(root), "backup": str(backup), "sources": [], "files": 0}
+    report = {"root": str(root), "backup": str(completed), "sources": [], "files": 0}
     # SQLite 的独占事务提供跨平台进程锁；另一个迁移进程不得同时改目录。
     with closing(sqlite3.connect(root / ".migration.sqlite3", timeout=300)) as lock:
         lock.execute("CREATE TABLE IF NOT EXISTS lock(id INTEGER PRIMARY KEY)")
@@ -574,8 +638,16 @@ def migrate_user_data(sources: list[Path], root: Path) -> dict:
         sources = [source.expanduser().absolute() for source in sources]
         if _has_live_writer([root, *sources]):
             raise BlockingIOError("ARTEMIS data is in use")
+        # 启动重试时来源可能变少，不能用当前清单标识这批工作。手动批次按来源隔离。
+        batch = "startup"
+        if not automatic:
+            paths = "\0".join(sorted({os.path.normcase(path) for path in sources}))
+            batch = hashlib.sha256(os.fsencode(paths)).hexdigest()[:16]
+        backup = completed.parent / ("pending-" + batch)
+        if _is_link(backup):
+            raise ValueError("Unexpected link in migration staging path")
         for source in sources:
-            if not source.exists() or source.resolve() == root or source.is_symlink():
+            if not source.exists() or source.resolve() == root or _is_link(source):
                 continue
             if source.resolve().is_relative_to(root):
                 continue
@@ -591,7 +663,6 @@ def migrate_user_data(sources: list[Path], root: Path) -> dict:
                     (source / name, root / name)
                     for name in (
                         ".env",
-                        ".cache",
                         "traces",
                         "app-projects.json",
                         "cache-exploration.sqlite3",
@@ -601,7 +672,8 @@ def migrate_user_data(sources: list[Path], root: Path) -> dict:
                         ".pause",
                     )
                 ]
-                entries.append((source / "scratch", root / "logs" / "mcp"))
+                for folder in ("scratch", ".cache"):
+                    entries.extend(_runtime_entries(source / folder, root))
                 # 版本化模板只复制初始用户配置，不移动或替换源码文件。
                 entries.extend(
                     (source / "config" / name, root / name)
@@ -637,15 +709,13 @@ def migrate_user_data(sources: list[Path], root: Path) -> dict:
                 else:
                     target = root / source.name
                 entries = [(source, target)]
-            elif source.name == "scratch" and (source / "mcp_stderr.log").is_file():
-                entries = [(source, root / "logs/mcp")]
-            elif source.name == "traces" and (source / "data_engine.db").is_file():
-                entries = [(source, root / "traces")]
-            elif source.name == ".cache" and (source / "visual_locations.sqlite3").is_file():
-                entries = [(source, root / ".cache")]
             elif (value := os.getenv("ARTEMIS_TRACES_DIR")) and source == Path(
                 value
             ).expanduser().absolute():
+                entries = [(source, root / "traces")]
+            elif source.name in ("scratch", ".cache"):
+                entries = _runtime_entries(source, root)
+            elif source.name == "traces" and (source / "data_engine.db").is_file():
                 entries = [(source, root / "traces")]
             elif source == Path(tempfile.gettempdir()).resolve() / "artemis":
                 entries = [(source, root / "tmp")]
@@ -660,23 +730,42 @@ def migrate_user_data(sources: list[Path], root: Path) -> dict:
                 old
                 for old, new in entries
                 if old.is_file()
-                and not old.is_symlink()
+                and not _is_link(old)
                 and (old.suffix in _DATABASE_SUFFIXES or new.suffix in _DATABASE_SUFFIXES)
             }
             for old in standalone_databases:
                 _finish_standalone_wal(old)
             for old, new in entries:
-                if not old.exists() or old.is_symlink():
+                if not old.exists() or _is_link(old) or old.resolve().is_relative_to(root):
                     continue
-                # 整份归档可包含凭据、截图、旧目录名；保护父目录也保护保留原模式的文件。
-                backup.mkdir(mode=0o700, parents=True, exist_ok=True)
-                files = list(old.rglob("*")) if old.is_dir() else [old]
+                # 源码模板只用于首次初始化。重复发现时不备份已存在的用户配置。
+                if (
+                    old.parent.name == "config"
+                    and (old.parent.parent / "pyproject.toml").is_file()
+                    and (old.parent.parent / "artemis").is_dir()
+                ):
+                    if not new.exists():
+                        _merge_file(old, new, backup / "canonical")
+                        report["files"] += 1
+                    continue
+                archived = (
+                    backup
+                    / "sources"
+                    / hashlib.sha256(str(old).encode()).hexdigest()[:12]
+                    / old.name
+                )
+                if archived.exists() or _is_link(archived):
+                    # 跨卷移动中断时两边都可能有独有内容，不能覆盖或嵌套复制。
+                    raise FileExistsError(f"Inspect interrupted migration archive: {archived}")
+                # 查询和命令行启动会反复重试。链接权限、数据库结构都要先检查。
+                new.parent.mkdir(parents=True, exist_ok=True)
+                probe = old.with_name(old.name + ".migration-link-" + uuid4().hex[:8])
+                probe.symlink_to(new, target_is_directory=old.is_dir())
+                probe.unlink()
+                files = old.rglob("*") if old.is_dir() else [old]
+                pairs = []
                 for file in files:
-                    if (
-                        not file.is_file()
-                        or file.is_symlink()
-                        or file.name.endswith(("-wal", "-shm"))
-                    ):
+                    if not file.is_file() or _is_link(file) or file.name.endswith(("-wal", "-shm")):
                         continue
                     relative = file.relative_to(old) if old.is_dir() else Path()
                     if file.name in (
@@ -686,29 +775,16 @@ def migrate_user_data(sources: list[Path], root: Path) -> dict:
                         ".antigravity_ls_address",
                     ):
                         continue
-                    _merge_file(file, new / relative if old.is_dir() else new, backup / "canonical")
+                    target = new / relative if old.is_dir() else new
+                    if file.suffix in _DATABASE_SUFFIXES or target.suffix in _DATABASE_SUFFIXES:
+                        _preflight_database(file, target)
+                    pairs.append((file, target))
+                # 归档可包含凭据、截图、旧目录名；先保护父目录。
+                backup.mkdir(mode=0o700, parents=True, exist_ok=True)
+                for file, target in pairs:
+                    _merge_file(file, target, backup / "canonical")
                     report["files"] += 1
-                if checkout and old.parent == source / "config":
-                    continue
-                if (
-                    (old.parent.parent / "pyproject.toml").is_file()
-                    and (old.parent.parent / "artemis").is_dir()
-                    and old.parent.name == "config"
-                ):
-                    # 显式引用源码模板时仅复制，不能把版本化配置改成运行数据链接。
-                    continue
-                archived = (
-                    backup
-                    / "sources"
-                    / hashlib.sha256(str(old).encode()).hexdigest()[:12]
-                    / old.name
-                )
                 archived.parent.mkdir(parents=True, exist_ok=True)
-                # 先证明系统允许建立链接，再归档原目录；后一步失败时立即恢复。
-                new.parent.mkdir(parents=True, exist_ok=True)
-                probe = old.with_name(old.name + ".migration-link-" + uuid4().hex[:8])
-                probe.symlink_to(new, target_is_directory=old.is_dir())
-                probe.unlink()
                 # 只读合并也会为 WAL 库重新创建空副文件；切换旧入口前须由 SQLite 再次收尾。
                 if old in standalone_databases:
                     _finish_standalone_wal(old)
@@ -724,6 +800,7 @@ def migrate_user_data(sources: list[Path], root: Path) -> dict:
             (backup / "report.json").write_text(
                 json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
             )
+            backup.rename(completed)
         lock.commit()
     return report
 

@@ -62,6 +62,187 @@ def test_checkout_migration_moves_only_runtime_data(tmp_path):
     assert (root / "logs/mcp/mcp_stderr.log").read_text() == "diagnostics"
 
 
+@pytest.mark.parametrize("direct_first", [True, False])
+def test_checkout_startup_ignores_pytest_databases_and_tool_caches(
+    tmp_path, monkeypatch, direct_first
+):
+    """历史 scratch 既可能单独发现，也可能随源码发现。两种顺序都只处理运行文件。"""
+    checkout, root = tmp_path / "checkout", tmp_path / ".artemis"
+    (checkout / "artemis").mkdir(parents=True)
+    (checkout / "pyproject.toml").touch()
+    (checkout / "config").mkdir()
+    (checkout / "config/artemis.jsonc").write_text("template")
+    scratch = checkout / "scratch"
+    test_db = scratch / "pytest-speed-full-1/test_verdict0/artemis.db"
+    _database(test_db, "CREATE TABLE sessions(session_id TEXT)", [("test",)])
+    (scratch / "keep.py").write_text("pass")
+    (scratch / "mcp_stderr.log").write_text("old")
+    (scratch / "mcp_launch_debug.log").write_text("launch")
+    cache = checkout / ".cache"
+    _database(cache / "visual_locations.sqlite3", "CREATE TABLE locations(id TEXT PRIMARY KEY)", [])
+    (cache / "uv-install").mkdir()
+    (cache / "uv-install/tool").write_text("keep")
+    (root / "logs/mcp").mkdir(parents=True)
+    (root / "logs/mcp/mcp_stderr.log").write_text("current")
+    (root / "artemis.jsonc").write_text("custom")
+    sources = [scratch, cache, checkout]
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(
+        migration, "legacy_sources", lambda *_: sources if direct_first else sources[::-1]
+    )
+    migration.ensure_user_data(root, checkout)
+    assert (root / "logs/mcp/mcp_launch_debug.log").read_text() == "launch"
+    assert (root / "logs/mcp/mcp_stderr.log").read_text() == "current"
+    assert (root / ".cache/visual_locations.sqlite3").is_file()
+    assert (root / "artemis.jsonc").read_text() == "custom"
+    assert not scratch.is_symlink() and not cache.is_symlink()
+    assert test_db.exists() and not test_db.is_symlink()
+    assert (scratch / "keep.py").read_text() == "pass"
+    assert (cache / "uv-install/tool").read_text() == "keep"
+    assert not list(root.rglob("artemis.db"))
+    assert not list(root.rglob("keep.py"))
+    assert not list(root.rglob("uv-install"))
+    before = set((root / "backups").rglob("*"))
+    assert before
+    migration.ensure_user_data(root, checkout, retry=True)
+    assert set((root / "backups").rglob("*")) == before
+
+
+def test_repeated_failed_merge_does_not_back_up_until_repair(tmp_path, monkeypatch, caplog):
+    """真实库不能安全合并时，保留双方数据，修复旧库后仍能重试。"""
+    old, root = tmp_path / "legacy", tmp_path / ".artemis"
+    db = old / "traces/data_engine.db"
+    schema = "CREATE TABLE sessions(session_id TEXT PRIMARY KEY)"
+    _database(root / "traces/data_engine.db", schema, [("current",)])
+    _database(db, "CREATE TABLE sessions(session_id TEXT)", [("old",)])
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(migration, "legacy_sources", lambda *_: [old])
+    for _ in range(3):
+        migration.ensure_user_data(root, retry=True)
+    assert "without primary key" in caplog.text
+    assert not list((root / "backups").glob("*"))
+    assert not old.is_symlink()
+    with closing(sqlite3.connect(db)) as conn, conn:
+        assert conn.execute("SELECT * FROM sessions").fetchall() == [("old",)]
+        conn.execute("DROP TABLE sessions")
+        conn.execute(schema)
+        conn.execute("INSERT INTO sessions VALUES ('old')")
+    migration.ensure_user_data(root, retry=True)
+    assert len(list((root / "backups").glob("migration-*"))) == 1
+    with closing(sqlite3.connect(root / "traces/data_engine.db")) as conn:
+        assert sorted(conn.execute("SELECT * FROM sessions")) == [("current",), ("old",)]
+
+
+def test_unavailable_link_support_does_not_merge_or_create_backups(tmp_path, monkeypatch):
+    old, root = tmp_path / "legacy", tmp_path / ".artemis"
+    old.mkdir()
+    (old / "frame.png").write_bytes(b"frame")
+
+    def denied(*args, **kwargs):
+        raise PermissionError("link creation denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "symlink_to", denied)
+        for _ in range(2):
+            with pytest.raises(PermissionError):
+                migrate_user_data([old], root)
+        assert not list((root / "backups").glob("*"))
+        assert not (root / "frame.png").exists()
+        assert (old / "frame.png").read_bytes() == b"frame"
+    assert migrate_user_data([old], root)["files"] == 1
+
+
+def test_interrupted_archive_reuses_first_snapshot_and_can_finish(tmp_path, monkeypatch):
+    """归档前遇到文件占用，重试不覆盖首次迁移前的数据，也不重复创建备份。"""
+    old, root = tmp_path / "legacy", tmp_path / ".artemis"
+    schema = "CREATE TABLE sessions(session_id TEXT PRIMARY KEY)"
+    _database(old / "data_engine.db", schema, [("old",)])
+    _database(root / "data_engine.db", schema, [("current",)])
+
+    def locked(*args, **kwargs):
+        raise PermissionError("file in use")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(migration.shutil, "move", locked)
+        for _ in range(3):
+            with pytest.raises(PermissionError, match="file in use"):
+                migrate_user_data([old], root)
+            assert old.is_dir() and not old.is_symlink()
+            assert len(list((root / "backups").iterdir())) == 1
+            assert len(list((root / "backups").rglob("data_engine.db"))) == 1
+
+    report = migrate_user_data([old], root)
+    backup = Path(report["backup"])
+    assert list((root / "backups").iterdir()) == [backup]
+    saved = next((backup / "canonical").rglob("data_engine.db"))
+    with closing(sqlite3.connect(saved)) as db:
+        assert db.execute("SELECT * FROM sessions").fetchall() == [("current",)]
+    with closing(sqlite3.connect(root / "data_engine.db")) as db:
+        assert sorted(db.execute("SELECT * FROM sessions")) == [("current",), ("old",)]
+    assert migrate_user_data([old], root)["files"] == 0
+    assert list((root / "backups").iterdir()) == [backup]
+
+
+def test_startup_reuses_snapshot_when_one_source_already_finished(tmp_path, monkeypatch):
+    """第二个来源归档失败后，只重试第二个来源也应保留同一份原始快照。"""
+    root, first, second = tmp_path / ".artemis", tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    (first / "image.jpg").write_bytes(b"image")
+    schema = "CREATE TABLE sessions(session_id TEXT PRIMARY KEY)"
+    _database(second / "data_engine.db", schema, [("old",)])
+    _database(root / "data_engine.db", schema, [("current",)])
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(migration, "legacy_sources", lambda *_: [first, second])
+    move = migration.shutil.move
+
+    def lock_second(src, dst):
+        if Path(src) == second:
+            raise PermissionError("busy")
+        return move(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(migration.shutil, "move", lock_second)
+        migration.ensure_user_data(root)
+        assert first.is_symlink() and not second.is_symlink()
+        migration.ensure_user_data(root, retry=True)
+        assert len(list((root / "backups").iterdir())) == 1
+    migration.ensure_user_data(root, retry=True)
+    assert second.is_symlink()
+    (backup,) = (root / "backups").iterdir()
+    assert backup.name.startswith("migration-")
+    assert next((backup / "sources").rglob("image.jpg")).read_bytes() == b"image"
+    with closing(sqlite3.connect(next((backup / "canonical").rglob("data_engine.db")))) as db:
+        assert db.execute("SELECT * FROM sessions").fetchall() == [("current",)]
+
+
+@pytest.mark.parametrize("name", ["scratch", ".cache"])
+def test_explicit_traces_path_takes_precedence_over_directory_name(tmp_path, monkeypatch, name):
+    old, root = tmp_path / name, tmp_path / ".artemis"
+    _database(
+        old / "data_engine.db", "CREATE TABLE sessions(session_id TEXT PRIMARY KEY)", [("a",)]
+    )
+    monkeypatch.setenv("ARTEMIS_TRACES_DIR", str(old))
+    migrate_user_data([old], root)
+    assert old.is_symlink() and old.resolve() == (root / "traces").resolve()
+    assert (root / "traces/data_engine.db").is_file()
+
+
+def test_config_template_initializes_only_once_without_backup(tmp_path):
+    checkout, root = tmp_path / "checkout", tmp_path / ".artemis"
+    (checkout / "artemis").mkdir(parents=True)
+    (checkout / "pyproject.toml").touch()
+    (checkout / "config").mkdir()
+    template = checkout / "config/artemis.jsonc"
+    template.write_text("template")
+    assert migrate_user_data([checkout], root)["files"] == 1
+    assert (root / "artemis.jsonc").read_text() == "template"
+    (root / "artemis.jsonc").write_text("custom")
+    assert migrate_user_data([checkout, template], root)["files"] == 0
+    assert (root / "artemis.jsonc").read_text() == "custom"
+    assert not template.is_symlink()
+    assert not (root / "backups").exists()
+
+
 def test_metrics_deduplicate_snapshots_and_keep_independent_periods(tmp_path):
     """同起点的快照取最大计数，不同周期相加，重复迁移不会膨胀统计。"""
     schema = "CREATE TABLE cache_metrics(device_key TEXT,application TEXT,metric TEXT,count INTEGER,total_ms REAL,since REAL,PRIMARY KEY(device_key,application,metric))"
